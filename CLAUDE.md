@@ -106,6 +106,16 @@ stored P. Additional rows use the probe's **self** factors for κ. This mode
 requires a shared rate and excludes coupled decay. See `docs/SPEC.md` under
 "Step alignment" for the three optional columns, precision and formulas.
 
+### Opt-in offline history
+
+`history=HistoryKernel(...)` requires step alignment. `Analyzer._measure_batch`
+is the common masked path for targets and lags. Only T initializes geometry.
+`LocalBundleSource.history_lag` reads previous weights and batches outside the
+target selection without optimizer state. `OptimizerUpdate.history_products`
+computes the unscaled data-moment products. Keep the scalar reduction in
+`vatis/core/history.py`. See `docs/SPEC.md` under "Offline history kernel" for
+the assumptions, four methods and three additional optional columns.
+
 ### How `χ_loss` and `δL` are computed (cheap, fixed cost)
 
 These two are the same regardless of which `χ_net` estimator we use.
