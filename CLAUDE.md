@@ -111,8 +111,10 @@ requires a shared rate and excludes coupled decay. See `docs/SPEC.md` under
 `history=HistoryKernel(...)` requires step alignment. `Analyzer._measure_batch`
 is the common masked path for targets and lags. Only T initializes geometry.
 `LocalBundleSource.history_lag` reads previous weights and batches outside the
-target selection without optimizer state. `OptimizerUpdate.history_products`
-computes the unscaled data-moment products. Keep the scalar reduction in
+target selection without optimizer state. `OptimizerUpdate.measure_history_products`
+computes the unscaled data-moment products and optional decoupled decay
+products in one pass. With `include_weight_decay=True`, add decay once
+after forming the data moment. Keep the scalar reduction in
 `vatis/core/history.py`. See `docs/SPEC.md` under "Offline history kernel" for
 the assumptions, four methods and three additional optional columns.
 
