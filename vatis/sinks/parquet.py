@@ -66,6 +66,15 @@ _SCHEMA = pa.schema(
     ]
 )
 
+_STEP_SCHEMA = pa.schema(
+    [
+        *_SCHEMA,
+        ("update_batch", pa.string()),
+        ("step_metadata", pa.string()),
+        ("undefined_reason", pa.string()),
+    ]
+)
+
 #: Column names of a result file written by this version, in file order.
 RESULT_COLUMNS: tuple[str, ...] = tuple(_SCHEMA.names)
 
@@ -103,10 +112,24 @@ class ParquetSink(ResultSink):
         self.flush_every = flush_every
         self._buffer: list[ResultRow] = []
         self._writer: pq.ParquetWriter | None = None
+        self._schema = _SCHEMA
+
+    def enable_step_columns(self) -> None:
+        """Reserve optional columns before the first streaming flush."""
+        if self._writer is not None and self._schema == _SCHEMA:
+            raise ValueError("enable_step_columns() before flushing any legacy rows")
+        self._schema = _STEP_SCHEMA
 
     def write_rows(self, rows: list[ResultRow]) -> None:
         if not rows:
             return
+        if any(
+            r.update_batch is not None
+            or r.step_metadata is not None
+            or r.undefined_reason is not None
+            for r in rows
+        ):
+            self.enable_step_columns()
         self._buffer.extend(rows)
         if self.flush_every is not None and len(self._buffer) >= self.flush_every:
             self._flush_buffer()
@@ -114,10 +137,10 @@ class ParquetSink(ResultSink):
     def _flush_buffer(self) -> None:
         if not self._buffer:
             return
-        table = _rows_to_table(self._buffer)
+        table = _rows_to_table(self._buffer, self._schema)
         if self._writer is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self._writer = pq.ParquetWriter(self.path, schema=_SCHEMA)
+            self._writer = pq.ParquetWriter(self.path, schema=self._schema)
         self._writer.write_table(table)
         self._buffer.clear()
 
@@ -130,19 +153,19 @@ class ParquetSink(ResultSink):
             return
         # All-in-memory write at close time.
         if self._buffer:
-            table = _rows_to_table(self._buffer)
+            table = _rows_to_table(self._buffer, self._schema)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             pq.write_table(table, self.path)
             self._buffer.clear()
 
 
-def _rows_to_table(rows: list[ResultRow]) -> pa.Table:
-    cols: dict[str, list[object]] = {f.name: [] for f in _SCHEMA}
+def _rows_to_table(rows: list[ResultRow], schema: pa.Schema) -> pa.Table:
+    cols: dict[str, list[object]] = {f.name: [] for f in schema}
     for r in rows:
         d = r.to_dict()
         for k in cols:
             cols[k].append(d.get(k))
-    return pa.Table.from_pydict(cols, schema=_SCHEMA)
+    return pa.Table.from_pydict(cols, schema=schema)
 
 
 def read_results(

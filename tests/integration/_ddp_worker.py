@@ -236,6 +236,8 @@ def adamw_preconditioner(n_params: int) -> Preconditioner:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True)
+    parser.add_argument("--step-alignment", action="store_true")
+    parser.add_argument("--mask-last-shard", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--n-hutchinson", type=int, default=8)
@@ -320,6 +322,8 @@ def main() -> int:
             batch = make_tiny_lm_batch(
                 batch_size=args.batch_size, seed=args.seed, pad_fraction=0.25, device="cpu"
             )
+        if args.mask_last_shard:
+            batch["labels"][(args.batch_size + 1) // 2 :] = -100
         eval_batches = {"val": batch}
         update = None
         if args.update_response:
@@ -336,6 +340,8 @@ def main() -> int:
             revisions=["step0"],
             eval_batches=eval_batches,
             preconditioner=precond,
+            step_alignment=args.step_alignment,
+            cross_pairs=[("val", "other")] if args.step_alignment else None,
             update_response=None if update is None else (lambda ckpt_id: update),
             chi_net_method=args.chi_net_method,
             hutchinson_distribution=args.hutchinson_distribution,

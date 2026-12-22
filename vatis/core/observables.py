@@ -45,6 +45,7 @@ def chi_loss_cross_entropy_unnormalized(
     *,
     ignore_index: int = DEFAULT_IGNORE_INDEX,
     attention_mask: torch.Tensor | None = None,
+    dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Closed-form ``Sigma_{valid} (softmax - onehot)^2`` — without the 1/N^2 factor.
 
@@ -54,7 +55,7 @@ def chi_loss_cross_entropy_unnormalized(
     DDP ranks.
 
     Returns:
-        A 0-dim fp32 tensor holding the unnormalized squared sum of
+        A 0-dim (default fp32) tensor holding the unnormalized squared sum of
         ``(softmax(z) - onehot(y))`` at valid positions.
     """
     if logits.shape[:-1] != targets.shape:
@@ -65,17 +66,17 @@ def chi_loss_cross_entropy_unnormalized(
 
     mask = valid_token_mask(targets, ignore_index=ignore_index, attention_mask=attention_mask)
     if int(mask.sum().item()) <= 0:
-        return torch.zeros((), dtype=torch.float32, device=logits.device)
+        return torch.zeros((), dtype=dtype, device=logits.device)
 
-    z = logits.detach().to(dtype=torch.float32)
+    z = logits.detach().to(dtype=dtype)
     probs = F.softmax(z, dim=-1)
     safe_targets = targets.clone()
     safe_targets[~mask] = 0
-    onehot = F.one_hot(safe_targets, num_classes=z.shape[-1]).to(dtype=torch.float32)
+    onehot = F.one_hot(safe_targets, num_classes=z.shape[-1]).to(dtype=dtype)
     diff = probs - onehot  # (..., V)
-    mask_f = mask.to(dtype=torch.float32).unsqueeze(-1)
+    mask_f = mask.to(dtype=dtype).unsqueeze(-1)
     masked_diff = diff * mask_f
-    return (masked_diff * masked_diff).sum().to(dtype=torch.float32)
+    return (masked_diff * masked_diff).sum().to(dtype=dtype)
 
 
 def chi_loss_cross_entropy(

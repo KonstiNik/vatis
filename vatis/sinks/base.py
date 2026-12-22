@@ -84,8 +84,21 @@ class ResultRow:
     micro_batch_size: int | None = None
     hutchinson_distribution: str | None = None
 
+    # Present in the file only for runs with step alignment enabled.
+    update_batch: str | None = None
+    step_metadata: str | None = None
+    undefined_reason: str | None = None
+
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        fields = asdict(self)
+        if (
+            self.update_batch is None
+            and self.step_metadata is None
+            and self.undefined_reason is None
+        ):
+            for name in ("update_batch", "step_metadata", "undefined_reason"):
+                del fields[name]
+        return fields
 
 
 class ResultSink(ABC):

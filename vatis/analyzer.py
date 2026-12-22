@@ -68,16 +68,18 @@ error of the sampled values" says what the number is and is not.
 
 from __future__ import annotations
 
+import json
 import math
 import time
 import warnings
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import torch
 
 from vatis.core.chi_net import (
+    HutchinsonEstimator,
     build_estimator,
     select_chi_net_method,
 )
@@ -98,7 +100,13 @@ from vatis.core.preconditioner import (
     weighted_dot_fp64,
     weighted_sum_sq_fp64,
 )
-from vatis.core.update_response import OptimizerUpdate, weight_delta_dot_fp64
+from vatis.core.update_response import (
+    ADAM_FAMILY,
+    SGD_FAMILY,
+    OptimizerUpdate,
+    StepGeometry,
+    weight_delta_dot_fp64,
+)
 from vatis.data.batches import EvalBatchSpec, normalize_eval_batches
 from vatis.data.collate import iter_micro_batches, move_batch
 from vatis.distributed.ddp import (
@@ -193,6 +201,17 @@ UPDATE_STEP_OBSERVABLES: tuple[str, ...] = (
     "update_clip_factor",
 )
 
+ALIGNMENT_OBSERVABLES = (
+    "update_norm",
+    "update_norm_Pinv",
+    "update_grad_cosine",
+    "kappa_P",
+    "update_norm_data",
+    "update_norm_Pinv_data",
+    "update_grad_cosine_data",
+    "kappa_P_data",
+)
+
 # Measured only where the source can also supply ``theta_{t+1}``: the same
 # first-order change from the two stored weight vectors, the loss change the
 # step realized on B, and their difference (what first order leaves over).
@@ -227,6 +246,58 @@ PreconditionerLike = str | Preconditioner | PreconditionerFactory
 # ``_intersected_valid_mask_fn``). Bound here as a module-level alias because
 # ``Callable`` itself is deleted at the bottom of this module.
 EffectiveMaskFn = Callable[[Any, torch.Tensor], torch.Tensor]
+
+
+@dataclass
+class _Step:
+    """Checkpoint-local state. Only the update batch may initialize geometry."""
+
+    update: OptimizerUpdate
+    name: str
+    geometry: StepGeometry | None = None
+
+
+@dataclass(frozen=True)
+class _Trace:
+    value: float
+    stderr: float | None
+    capped: float | None
+    capped_stderr: float | None
+    identity: bool = False
+
+    @classmethod
+    def reduce(cls, result: ChiNetResult, device: torch.device) -> _Trace:
+        if result.chi_net_p is None:
+            raise RuntimeError(
+                "chi_net estimator was given a preconditioner but returned no chi_net_p"
+            )
+        return cls(
+            (
+                all_reduce_sum_scalar(float(result.chi_net_p), device)
+                if is_distributed()
+                else float(result.chi_net_p)
+            ),
+            _sqrt_optional(_all_reduce_optional(_optional_float(result.chi_net_p_var), device)),
+            _all_reduce_optional(_optional_float(result.chi_net_p_capped), device),
+            _sqrt_optional(
+                _all_reduce_optional(_optional_float(result.chi_net_p_capped_var), device)
+            ),
+        )
+
+    def cross(self, other: _Trace) -> _Trace:
+        capped = capped_stderr = None
+        if self.capped is not None and other.capped is not None:
+            capped = (self.capped * other.capped) ** 0.5
+            capped_stderr = _geometric_mean_stderr(
+                self.capped, self.capped_stderr, other.capped, other.capped_stderr
+            )
+        return _Trace(
+            (self.value * other.value) ** 0.5,
+            _geometric_mean_stderr(self.value, self.stderr, other.value, other.stderr),
+            capped,
+            capped_stderr,
+            self.identity,
+        )
 
 
 @dataclass
@@ -269,7 +340,7 @@ class Analyzer:
         observables: which observables to compute and emit. ``None`` (default)
             means all of ``ALL_OBSERVABLES``, plus all of ``P_OBSERVABLES`` when
             a ``preconditioner`` is configured. Pass an explicit list to select;
-            naming a P observable without a ``preconditioner`` is an error.
+            P rows require a ``preconditioner`` or ``step_alignment=True``.
         preconditioner: the diagonal ``P`` for the preconditioned observables, or
             ``None`` (default) for the raw observables only. See
             :data:`PreconditionerLike`. For a checkpoint bundle use
@@ -288,6 +359,9 @@ class Analyzer:
             bundle: ``update_response=source.update_response()`` with
             ``source.batch_a_spec()`` among the eval batches. Independent of
             ``preconditioner``.
+        step_alignment: with an update rule, measure the step's own P alongside
+            any configured preconditioner and report full and data-only step
+            lengths, gradient cosines and signed kappa_P. Hutchinson only.
         chi_net_method: ``"hutchinson"``, ``"per_sequence_cv"``, ``"opacus"``,
             or ``None`` for the default, ``"hutchinson"``.
         n_hutchinson: number of probe vectors per micro-batch. With at least
@@ -336,6 +410,7 @@ class Analyzer:
         observables: Sequence[str] | None = None,
         preconditioner: PreconditionerLike | None = None,
         update_response: UpdateResponseFactory | None = None,
+        step_alignment: bool = False,
         chi_net_method: str | None = None,
         n_hutchinson: int = 32,
         hutchinson_distribution: str = "rademacher",
@@ -360,17 +435,37 @@ class Analyzer:
                 "LocalBundleSource.update_response()"
             )
         self.update_response = update_response
+        self.step_alignment = step_alignment
+        if step_alignment and update_response is None:
+            raise ValueError("step_alignment requires update_response from a pre-step checkpoint")
+        if step_alignment and chi_net_method not in (None, "hutchinson"):
+            raise ValueError("step_alignment requires chi_net_method='hutchinson'")
+        if (
+            not step_alignment
+            and observables
+            and set(observables).intersection(ALIGNMENT_OBSERVABLES)
+        ):
+            raise ValueError("alignment observables require step_alignment=True")
         response_observables = (
             UPDATE_RESPONSE_OBSERVABLES + UPDATE_STEP_OBSERVABLES + REALIZED_CHANGE_OBSERVABLES
         )
         valid_observables = (
-            ALL_OBSERVABLES + P_OBSERVABLES + P_CAPPED_OBSERVABLES + response_observables
+            ALL_OBSERVABLES
+            + P_OBSERVABLES
+            + P_CAPPED_OBSERVABLES
+            + response_observables
+            + ALIGNMENT_OBSERVABLES
         )
         if observables is None:
             observables = (
                 ALL_OBSERVABLES
-                + (P_OBSERVABLES + P_CAPPED_OBSERVABLES if self.preconditioner is not None else ())
+                + (
+                    P_OBSERVABLES + P_CAPPED_OBSERVABLES
+                    if self.preconditioner is not None or step_alignment
+                    else ()
+                )
                 + (response_observables if self.update_response is not None else ())
+                + (ALIGNMENT_OBSERVABLES if step_alignment else ())
             )
         unknown = set(observables) - set(valid_observables)
         if unknown:
@@ -383,7 +478,7 @@ class Analyzer:
                 "checkpoint bundle: LocalBundleSource.update_response())"
             )
         requested_p = set(observables) & set(P_OBSERVABLES + P_CAPPED_OBSERVABLES)
-        if requested_p and self.preconditioner is None:
+        if requested_p and self.preconditioner is None and not step_alignment:
             raise ValueError(
                 f"observables {sorted(requested_p)} are preconditioned observables "
                 "but no preconditioner was given; pass preconditioner=... (e.g. "
@@ -407,6 +502,10 @@ class Analyzer:
 
         # Sink wiring
         self.sinks: list[ResultSink] = self._normalize_sinks(sink)
+        if step_alignment:
+            for target in self.sinks:
+                if isinstance(target, ParquetSink):
+                    target.enable_step_columns()
 
         # Per-batch self-pair scratch caches. ``_compute_cross_pair`` reads
         # ``chi_loss`` / ``chi_net`` for each named batch from these dicts;
@@ -417,16 +516,14 @@ class Analyzer:
         self._chi_net_cache: dict[str, float] = {}
         # Same, for the preconditioned chi_net^P (the cross pair takes
         # the geometric mean of the two batches' values, exactly as for raw).
-        self._chi_net_p_cache: dict[str, float] = {}
-        self._chi_net_p_capped_cache: dict[str, float] = {}
+        self._weighted_traces: dict[tuple[str, str], _Trace] = {}
+        self._grad_sq: dict[str, float] = {}
         # What the cross pair needs to say how its rows were obtained: the
         # estimator each batch was measured with, and the standard error of each
         # batch's chi_net / chi_net^P / capped part (``None`` where there is none).
         self._chi_net_method_cache: dict[str, str] = {}
         self._hutchinson_distribution_cache: dict[str, str | None] = {}
         self._chi_net_stderr_cache: dict[str, float | None] = {}
-        self._chi_net_p_stderr_cache: dict[str, float | None] = {}
-        self._chi_net_p_capped_stderr_cache: dict[str, float | None] = {}
 
     @staticmethod
     def _normalize_sinks(
@@ -581,7 +678,19 @@ class Analyzer:
                 name: spec.get_batch(ckpt_id) for name, spec in self.eval_batches.items()
             }
             update_name = _locate_update_batch(update, raw_batches, ckpt_id)
+        step = None
+        if self.step_alignment:
+            if update is None or update_name is None:
+                raise ValueError(
+                    f"checkpoint {ckpt_id!r}: step_alignment needs a complete update rule"
+                )
+            step = _Step(update, update_name)
         precond = self._resolve_preconditioner(bundle, ckpt_id)
+        if step is not None:
+            descriptor = step.update.step_descriptor()
+            if precond is not None and precond.descriptor == descriptor:
+                raise ValueError(f"duplicate step preconditioner descriptor {descriptor!r}")
+        self._weighted_traces.clear()
 
         # Self pairs first. We cache a batch's full parameter-space gradient
         # ONLY if some cross pair will consume it via the dot product. Caching it
@@ -603,7 +712,12 @@ class Analyzer:
         per_batch_n_valid: dict[str, int] = {}
         no_gradient: tuple[int, ...] = ()
 
-        for name, spec in self.eval_batches.items():
+        order = list(self.eval_batches)
+        if step is not None:
+            order.remove(step.name)
+            order.insert(0, step.name)
+        for name in order:
+            spec = self.eval_batches[name]
             self_result, g_full = self._compute_self_pair(
                 bundle,
                 ckpt_id,
@@ -613,6 +727,7 @@ class Analyzer:
                 precond,
                 raw_batch=None if raw_batches is None else raw_batches[name],
                 track_no_gradient=name == update_name,
+                step=step,
             )
             result.rows.extend(self_result)
             per_batch_n_valid[name] = self._last_n_valid
@@ -647,9 +762,44 @@ class Analyzer:
                 n_valid_b=per_batch_n_valid[b],
                 bundle=bundle,
                 precond=precond,
+                geometry=None if step is None else step.geometry,
             )
             result.rows.extend(cross_rows)
 
+        if step is not None:
+            assert step.geometry is not None
+            # One immutable string per checkpoint. Parquet dictionary encoding
+            # shares the repeated value, including on filtered subsets of rows.
+            group_ids: dict[object, int] = {}
+            groups: list[dict[str, Any]] = []
+            for h in step.update.hypers:
+                if h not in group_ids:
+                    group_ids[h] = len(groups)
+                    groups.append(asdict(h))
+            metadata = json.dumps(
+                {
+                    "step": (
+                        step.update.checkpoint_step
+                        if step.update.checkpoint_step is not None
+                        else step.update.step
+                    ),
+                    "bias_correction_step": step.update.step
+                    if step.update.family == ADAM_FAMILY
+                    else None,
+                    "optimizer": step.update.descriptor,
+                    "clip_grad_norm": step.update.clip_grad_norm,
+                    "clip_factor": step.geometry.clip,
+                    "parameter_groups": groups,
+                    "group_by_parameter": [group_ids[h] for h in step.update.hypers],
+                    "parameter_dtypes": sorted({str(p.dtype) for p in bundle.params}),
+                    "gradient_dtype": str(per_batch_grad_cache[step.name].dtype),
+                    "step_P_dtype": str(step.geometry.preconditioner.dtype),
+                    "ignore_index": self.ignore_index,
+                    "seed": self.seed,
+                },
+                separators=(",", ":"),
+            )
+        precond = None  # Done with the stored diagonal before loading any successor.
         if update is not None and raw_batches is not None and update_name is not None:
             result.rows.extend(
                 self._compute_update_response(
@@ -662,8 +812,14 @@ class Analyzer:
                     grads=per_batch_grad_cache,
                     n_valid=per_batch_n_valid,
                     raw_batches=raw_batches,
+                    step=step,
                 )
             )
+
+        if step is not None:
+            for row in result.rows:
+                row.update_batch = step.name
+                row.step_metadata = metadata
 
         if is_main_rank() and self.sinks:
             for s in self.sinks:
@@ -731,6 +887,7 @@ class Analyzer:
         *,
         raw_batch: Any = None,
         track_no_gradient: bool = False,
+        step: _Step | None = None,
     ) -> tuple[list[ResultRow], torch.Tensor | None]:
         """Compute chi_loss / delta_loss / chi_net / chi_pos for one batch.
 
@@ -774,6 +931,11 @@ class Analyzer:
         # then divide by N_total^2 once at the end. This avoids the
         # micro-batch normalization mistake where each micro divides by its
         # own N instead of the global N.
+        precision = (
+            torch.float64
+            if step and all(p.dtype == torch.float64 for p in bundle.params)
+            else torch.float32
+        )
         chi_loss_raw_local = torch.zeros((), dtype=torch.float64, device=device)
         n_valid_local = 0
         for _start, _stop, micro in iter_micro_batches(local_batch, self.micro_batch_size):
@@ -784,7 +946,11 @@ class Analyzer:
             # so must chi_net and delta_loss below -- hence the one shared mask.
             effective_mask = valid_mask_fn(micro, logits)
             raw = chi_loss_cross_entropy_unnormalized(
-                logits, targets, ignore_index=self.ignore_index, attention_mask=effective_mask
+                logits,
+                targets,
+                ignore_index=self.ignore_index,
+                attention_mask=effective_mask,
+                dtype=precision,
             )
             chi_loss_raw_local = chi_loss_raw_local + raw.to(dtype=torch.float64)
             n_valid_local += int(effective_mask.sum().item())
@@ -799,7 +965,7 @@ class Analyzer:
         # to assemble grad of (1/N_local) Σ ℓ_local — i.e. the rank's
         # *local* mean loss. The all-reduce step weights it by n_valid_local
         # to recover the *global* mean loss gradient.
-        flat_grad_local = _zero_param_vector(bundle.params, device)
+        flat_grad_local = _zero_param_vector(bundle.params, device, precision)
         # Slot 0 counts the backwards that ran, slot i + 1 the backwards that
         # handed parameter i a gradient. Kept (and all-reduced) only on request.
         received = (
@@ -847,6 +1013,52 @@ class Analyzer:
                 del logits
             delta_loss_local = _sum_sq_fp64(flat_grad_local)
 
+        # The metric shared by all batches depends on the global gradient
+        # of A. Reduce before the first probe, even on a rank with no tokens.
+        if is_distributed():
+            import torch.distributed as dist
+
+            chi_loss_raw_global = all_reduce_sum_scalar(float(chi_loss_raw_local), device)
+            n_valid_global = int(all_reduce_sum_scalar(float(n_valid_local), device))
+            # Each rank's grad is grad_theta((1/n_local) Σ_local ℓ); we want
+            # grad_theta((1/n_global) Σ_all ℓ) = Σ_r (n_local_r / n_global) *
+            # rank_grad_r. So multiply each rank's local grad by
+            # (n_local / n_global) before all-reduce-sum.
+            if n_valid_global > 0 and n_total_for_loss > 0:
+                rank_weight = float(n_total_for_loss) / float(n_valid_global)
+            else:
+                rank_weight = 0.0
+            flat_grad_local.mul_(rank_weight)
+            dist.all_reduce(flat_grad_local, op=dist.ReduceOp.SUM)
+            if received is not None:
+                dist.all_reduce(received, op=dist.ReduceOp.SUM)
+            delta_loss_global = float(_sum_sq_fp64(flat_grad_local))
+        else:
+            chi_loss_raw_global = float(chi_loss_raw_local)
+            n_valid_global = n_valid_local
+            delta_loss_global = float(delta_loss_local)
+
+        diagonals = [precond]
+        if step is not None:
+            if n_valid_global == 0:
+                raise ValueError(f"step_alignment: batch {batch_name!r} has no valid tokens")
+            if batch_name == step.name:
+                # A missing gradient and an explicit zero both look zero in the
+                # flat vector. Adam may skip the former entirely (including v).
+                assert received is not None
+                if step.update.family == ADAM_FAMILY and bool((received[1:] == 0).any()):
+                    index = received[1:].tolist().index(0)
+                    raise ValueError(
+                        f"parameter {_parameter_names(bundle)[index]!r} receives no gradient on "
+                        "the update batch. Its Adam step preconditioner is ambiguous."
+                    )
+                step.geometry = step.update.prepare_step(flat_grad_local, bundle.params)
+            assert step.geometry is not None
+            metric = step.geometry.preconditioner
+            # For SGD the step P is identity. Reuse the raw dot and trace.
+            if step.update.family != SGD_FAMILY:
+                diagonals = [metric] if precond is None else [precond, metric]
+
         # ----- chi_net (per-rank partial) -----
         method = select_chi_net_method(b_total=_global_b, requested=self.chi_net_method_request)
         estimator = build_estimator(
@@ -885,17 +1097,34 @@ class Analyzer:
         probe_seed = _per_call_seed(self.seed, ckpt_id, batch_name)
         gen = torch.Generator()
         gen.manual_seed(_rank_probe_seed(probe_seed, get_rank()))
-        chi_net_result: ChiNetResult = estimator.compute(
-            bundle.model,
-            local_batch,
-            bundle.forward_fn,
-            loss_fn=loss_fn,
-            valid_mask_fn=valid_mask_fn,
-            params=bundle.params,
-            micro_batch_size=self.micro_batch_size,
-            generator=gen,
-            preconditioner=precond,
-        )
+        if step is not None:
+            assert isinstance(estimator, HutchinsonEstimator)
+            estimates = estimator.compute_many(
+                bundle.model,
+                local_batch,
+                bundle.forward_fn,
+                valid_mask_fn=valid_mask_fn,
+                params=bundle.params,
+                micro_batch_size=self.micro_batch_size,
+                generator=gen,
+                preconditioners=diagonals,
+                output_dtype=precision,
+            )
+        else:
+            estimates = [
+                estimator.compute(
+                    bundle.model,
+                    local_batch,
+                    bundle.forward_fn,
+                    loss_fn=loss_fn,
+                    valid_mask_fn=valid_mask_fn,
+                    params=bundle.params,
+                    micro_batch_size=self.micro_batch_size,
+                    generator=gen,
+                    preconditioner=precond,
+                )
+            ]
+        chi_net_result = estimates[0]
         # Permanent tripwire. Both paths now mask with the same closure, so their
         # valid-position counts agree by construction; a disagreement means a
         # masking path drifted apart again (this repo's most expensive bug class,
@@ -909,107 +1138,30 @@ class Analyzer:
                 "-- chi_pos would be rescaled by their ratio. This is an internal invariant "
                 "of vatis, not a user error; please report it."
             )
-        chi_net_local = chi_net_result.chi_net.to(dtype=torch.float64).to(device)
-        if precond is None:
-            chi_net_p_local = None
-        elif chi_net_result.chi_net_p is None:
-            raise RuntimeError(
-                f"chi_net estimator {estimator.name!r} was given a preconditioner but "
-                "returned no chi_net_p; the preconditioned observables are implemented in "
-                "'hutchinson' and 'per_sequence_cv' only"
-            )
-        else:
-            chi_net_p_local = chi_net_result.chi_net_p.to(dtype=torch.float64).to(device)
-        # Only a P with a ceiling has a capped part (None otherwise).
-        chi_net_p_capped_local = (
-            None
-            if chi_net_result.chi_net_p_capped is None
-            else chi_net_result.chi_net_p_capped.to(dtype=torch.float64).to(device)
-        )
-        # The estimator's own variance of each of the three numbers under the
-        # probe draw (``None``: a single probe per micro-batch, nothing to
-        # estimate a spread from). Per-rank partial sums, like the estimates.
-        chi_net_var_local = _optional_float(chi_net_result.chi_net_var)
-        chi_net_p_var_local = (
-            None if chi_net_p_local is None else _optional_float(chi_net_result.chi_net_p_var)
-        )
-        chi_net_p_capped_var_local = (
-            None
-            if chi_net_p_capped_local is None
-            else _optional_float(chi_net_result.chi_net_p_capped_var)
-        )
-
-        # ----- All-reduce: chi_loss, chi_net, n_valid, delta_loss grad -----
-        # delta_loss needs the FULL gradient (sum across ranks) to compute its
-        # squared norm correctly: ||sum_r g_r||^2, not sum_r ||g_r||^2.
-        # We re-weight the local grad and all-reduce-sum, then square locally.
+        chi_net_global = float(chi_net_result.chi_net)
+        chi_net_var_global = _optional_float(chi_net_result.chi_net_var)
         if is_distributed():
-            import torch.distributed as dist
+            chi_net_global = all_reduce_sum_scalar(chi_net_global, device)
+            chi_net_var_global = _all_reduce_optional(chi_net_var_global, device)
+        weighted = [
+            (p, _Trace.reduce(r, device))
+            for p, r in zip(diagonals, estimates, strict=True)
+            if p is not None
+        ]
 
-            chi_loss_raw_global = all_reduce_sum_scalar(float(chi_loss_raw_local), device)
-            chi_net_global = all_reduce_sum_scalar(float(chi_net_local), device)
-            chi_net_p_global = (
-                None
-                if chi_net_p_local is None
-                else all_reduce_sum_scalar(float(chi_net_p_local), device)
-            )
-            chi_net_p_capped_global = (
-                None
-                if chi_net_p_capped_local is None
-                else all_reduce_sum_scalar(float(chi_net_p_capped_local), device)
-            )
-            # The variances add across ranks exactly as across micro-batches:
-            # every rank draws its own probe stream (``_rank_probe_seed``), so the
-            # ranks' partial estimates are independent. Whether a variance exists
-            # depends only on ``n_hutchinson`` and the preconditioner, which all
-            # ranks share, so either every rank reduces it or none does.
-            chi_net_var_global = _all_reduce_optional(chi_net_var_local, device)
-            chi_net_p_var_global = _all_reduce_optional(chi_net_p_var_local, device)
-            chi_net_p_capped_var_global = _all_reduce_optional(chi_net_p_capped_var_local, device)
-            n_valid_global = int(all_reduce_sum_scalar(float(n_valid_local), device))
-            # Each rank's grad is grad_theta((1/n_local) Σ_local ℓ); we want
-            # grad_theta((1/n_global) Σ_all ℓ) = Σ_r (n_local_r / n_global) *
-            # rank_grad_r. So multiply each rank's local grad by
-            # (n_local / n_global) before all-reduce-sum.
-            if n_valid_global > 0 and n_total_for_loss > 0:
-                rank_weight = float(n_total_for_loss) / float(n_valid_global)
-            else:
-                rank_weight = 0.0
-            flat_grad_local.mul_(rank_weight)
-            dist.all_reduce(flat_grad_local, op=dist.ReduceOp.SUM)
-            if received is not None:
-                dist.all_reduce(received, op=dist.ReduceOp.SUM)
-            delta_loss_global = float(_sum_sq_fp64(flat_grad_local))
-        else:
-            chi_loss_raw_global = float(chi_loss_raw_local)
-            chi_net_global = float(chi_net_local)
-            chi_net_p_global = None if chi_net_p_local is None else float(chi_net_p_local)
-            chi_net_p_capped_global = (
-                None if chi_net_p_capped_local is None else float(chi_net_p_capped_local)
-            )
-            chi_net_var_global = chi_net_var_local
-            chi_net_p_var_global = chi_net_p_var_local
-            chi_net_p_capped_var_global = chi_net_p_capped_var_local
-            n_valid_global = n_valid_local
-            delta_loss_global = float(delta_loss_local)
-
-        # delta_loss^P = grad L^T P grad L: the same (all-reduced) gradient
-        # vector, reduced again with the elementwise P weight. No backward.
-        delta_loss_p_global = (
-            None if precond is None else float(weighted_sum_sq_fp64(flat_grad_local, precond.diag))
-        )
-        # ... and once more over the entries at P's ceiling only (exactly zero,
-        # without a pass, when there are none).
-        delta_loss_p_capped_global: float | None = None
-        if precond is not None and precond.ceiling is not None:
-            delta_loss_p_capped_global = (
-                float(
-                    weighted_sum_sq_fp64(
-                        flat_grad_local, precond.diag, min_weight=precond.capped_weight_floor
-                    )
+        if step is not None and step.update.family == SGD_FAMILY:
+            assert step.geometry is not None
+            weighted.append(
+                (
+                    step.geometry.preconditioner,
+                    _Trace(
+                        chi_net_global,
+                        _sqrt_optional(chi_net_var_global),
+                        None,
+                        None,
+                        identity=True,
+                    ),
                 )
-                if precond.count_capped() > 0
-                else 0.0
             )
 
         wallclock_s = time.perf_counter() - t0
@@ -1020,14 +1172,9 @@ class Analyzer:
         chi_loss_norm = chi_loss_global * norm
         chi_net_norm = chi_net_global / norm
         chi_pos_value = float(chi_pos(delta_loss_global, chi_loss_global, chi_net_global))
-        # chi_pos^P uses the SAME chi_loss (kernel-independent) and the same
-        # normalization convention; chi_pos is invariant under the sqrt(N_A N_B)
-        # factors, so the unnormalized components are used here exactly as for raw.
-        chi_pos_p_value = (
-            None
-            if precond is None or delta_loss_p_global is None or chi_net_p_global is None
-            else float(chi_pos(delta_loss_p_global, chi_loss_global, chi_net_p_global))
-        )
+        for p, trace in weighted:
+            self._weighted_traces[batch_name, p.descriptor] = trace
+        self._grad_sq[batch_name] = delta_loss_global
 
         rows = self._emit_rows(
             ckpt_id=ckpt_id,
@@ -1045,19 +1192,14 @@ class Analyzer:
             n_hutchinson=self.n_hutchinson,
             hutchinson_seed=probe_seed,
             wallclock_s=wallclock_s,
-            precond=precond,
-            delta_loss_p=delta_loss_p_global,
-            chi_net_p=chi_net_p_global,
-            chi_pos_p_value=chi_pos_p_value,
-            delta_loss_p_capped=delta_loss_p_capped_global,
-            chi_net_p_capped=chi_net_p_capped_global,
+            weighted=weighted,
+            g_a=flat_grad_local,
+            g_b=flat_grad_local,
             chi_net_method=estimator.name,
             # What the estimator that ran says it drew its probes from -- not the
             # argument this analyzer was constructed with.
             hutchinson_distribution=_optional_str(chi_net_result.extras.get("distribution")),
             chi_net_stderr=_sqrt_optional(chi_net_var_global),
-            chi_net_p_stderr=_sqrt_optional(chi_net_p_var_global),
-            chi_net_p_capped_stderr=_sqrt_optional(chi_net_p_capped_var_global),
         )
 
         # Cache the (already-reduced) full gradient for cross-pair use.
@@ -1097,6 +1239,7 @@ class Analyzer:
         n_valid_b: int,
         bundle: ModelBundle,
         precond: Preconditioner | None = None,
+        geometry: StepGeometry | None = None,
     ) -> list[ResultRow]:
         """Compute the cross delta_loss + chi_pos using cached self gradients.
 
@@ -1115,13 +1258,16 @@ class Analyzer:
         callers that violate the ordering — silently falling back to a zero
         chi_loss / chi_net would mask the bug.
         """
+        metrics = [] if precond is None else [precond]
+        if geometry is not None:
+            metrics.append(geometry.preconditioner)
         missing = [
             name
             for name in (name_a, name_b)
             if name not in self._chi_loss_cache
             or name not in self._chi_net_cache
             or name not in self._chi_net_method_cache
-            or (precond is not None and name not in self._chi_net_p_cache)
+            or any((name, p.descriptor) not in self._weighted_traces for p in metrics)
         ]
         if missing:
             raise RuntimeError(
@@ -1161,52 +1307,15 @@ class Analyzer:
             chi_pos(delta_loss_cross_value, chi_loss_cross_value, chi_net_cross_value)
         )
 
-        # Preconditioned observables, same shape: the P-weighted gradient dot and the
-        # geometric mean of the two batches' chi_net^P (i.e.
-        # ||P^{1/2} J^A||_F * ||P^{1/2} J^B||_F, as the raw cross pair does).
-        delta_loss_p_cross: float | None = None
-        chi_net_p_cross: float | None = None
-        chi_pos_p_value: float | None = None
-        chi_net_p_cross_stderr: float | None = None
-        if precond is not None:
-            delta_loss_p_cross = float(weighted_dot_fp64(g_a, g_b, precond.diag))
-            chi_net_p_cross = (self._chi_net_p_cache[name_a] * self._chi_net_p_cache[name_b]) ** 0.5
-            chi_net_p_cross_stderr = _geometric_mean_stderr(
-                self._chi_net_p_cache[name_a],
-                self._chi_net_p_stderr_cache.get(name_a),
-                self._chi_net_p_cache[name_b],
-                self._chi_net_p_stderr_cache.get(name_b),
+        weighted = [
+            (
+                p,
+                self._weighted_traces[name_a, p.descriptor].cross(
+                    self._weighted_traces[name_b, p.descriptor]
+                ),
             )
-            chi_pos_p_value = float(
-                chi_pos(delta_loss_p_cross, chi_loss_cross_value, chi_net_p_cross)
-            )
-
-        # The same two quantities with P restricted to its ceiling entries. The
-        # dot is linear in P, so this is the capped part of delta_loss_P(A, B).
-        # The cross chi_net_P is a geometric mean, which is not: its capped row is
-        # the geometric mean of the two batches' capped parts.
-        delta_loss_p_capped_cross: float | None = None
-        chi_net_p_capped_cross: float | None = None
-        chi_net_p_capped_cross_stderr: float | None = None
-        if precond is not None and precond.ceiling is not None:
-            delta_loss_p_capped_cross = (
-                float(
-                    weighted_dot_fp64(
-                        g_a, g_b, precond.diag, min_weight=precond.capped_weight_floor
-                    )
-                )
-                if precond.count_capped() > 0
-                else 0.0
-            )
-            chi_net_p_capped_cross = (
-                self._chi_net_p_capped_cache[name_a] * self._chi_net_p_capped_cache[name_b]
-            ) ** 0.5
-            chi_net_p_capped_cross_stderr = _geometric_mean_stderr(
-                self._chi_net_p_capped_cache[name_a],
-                self._chi_net_p_capped_stderr_cache.get(name_a),
-                self._chi_net_p_capped_cache[name_b],
-                self._chi_net_p_capped_stderr_cache.get(name_b),
-            )
+            for p in metrics
+        ]
 
         # One estimator for the whole run with today's selector (the request, or
         # the default, for every batch). The estimator is still resolved per
@@ -1239,17 +1348,12 @@ class Analyzer:
             n_hutchinson=self.n_hutchinson,
             hutchinson_seed=None,
             wallclock_s=None,
-            precond=precond,
-            delta_loss_p=delta_loss_p_cross,
-            chi_net_p=chi_net_p_cross,
-            chi_pos_p_value=chi_pos_p_value,
-            delta_loss_p_capped=delta_loss_p_capped_cross,
-            chi_net_p_capped=chi_net_p_capped_cross,
+            weighted=weighted,
+            g_a=g_a,
+            g_b=g_b,
             chi_net_method=chi_net_method,
             hutchinson_distribution=hutchinson_distribution,
             chi_net_stderr=chi_net_cross_stderr,
-            chi_net_p_stderr=chi_net_p_cross_stderr,
-            chi_net_p_capped_stderr=chi_net_p_capped_cross_stderr,
         )
 
     # -------------------------------------------------------- update response
@@ -1278,6 +1382,7 @@ class Analyzer:
         grads: dict[str, torch.Tensor],
         n_valid: dict[str, int],
         raw_batches: dict[str, Any],
+        step: _Step | None,
     ) -> list[ResultRow]:
         """Rows for the update that was taken, on (update batch, B) for every B.
 
@@ -1300,13 +1405,18 @@ class Analyzer:
                 "response needs the loss gradient of every eval batch"
             )
         names = _parameter_names(bundle)
+        unused = {index: names[index] for index in no_gradient}
+        norms = None
+        geometry = None if step is None else step.geometry
         try:
-            terms = update.response(
-                grads[update_name],
-                grads,
-                bundle.params,
-                no_gradient={index: names[index] for index in no_gradient},
-            )
+            if geometry is None:
+                terms = update.response(
+                    grads[update_name], grads, bundle.params, no_gradient=unused
+                )
+            else:
+                terms, norms = update.response_with_norms(
+                    grads[update_name], grads, bundle.params, geometry, no_gradient=unused
+                )
         except ValueError as exc:
             raise ValueError(f"checkpoint {ckpt_id!r}: {exc}") from exc
 
@@ -1329,7 +1439,56 @@ class Analyzer:
         else:
             values[update_name]["update_lr_min"] = lowest
             values[update_name]["update_lr_max"] = highest
-        values[update_name]["update_clip_factor"] = update.clip_coefficient(grads[update_name])
+        values[update_name]["update_clip_factor"] = (
+            update.clip_coefficient(grads[update_name]) if geometry is None else geometry.clip
+        )
+        reasons: dict[tuple[str, str], str] = {}
+        errors: dict[tuple[str, str], float] = {}
+        if geometry is not None and norms is not None:
+            values[update_name].update(
+                update_norm=norms.full,
+                update_norm_Pinv=norms.full_pinv,
+                update_norm_data=norms.data,
+                update_norm_Pinv_data=norms.data_pinv,
+            )
+            for name, response in terms.items():
+                trace = self._weighted_traces[name, geometry.preconditioner.descriptor]
+                # Always use the probe's SELF factors, including for (A, B).
+                for suffix, change, length, inverse in (
+                    ("", response.total, norms.full, norms.full_pinv),
+                    ("_data", response.grad + response.hist, norms.data, norms.data_pinv),
+                ):
+                    cosine = "update_grad_cosine" + suffix
+                    kappa = "kappa_P" + suffix
+                    values[name][cosine] = _alignment_ratio(
+                        change,
+                        {"step": length, "probe_gradient": math.sqrt(self._grad_sq[name])},
+                        reasons,
+                        (name, cosine),
+                    )
+                    value = _alignment_ratio(
+                        change,
+                        {
+                            "step": inverse,
+                            "probe_loss_signal": math.sqrt(self._chi_loss_cache[name]),
+                            "probe_trace": math.sqrt(trace.value),
+                        },
+                        reasons,
+                        (name, kappa),
+                    )
+                    values[name][kappa] = value
+                    if trace.stderr is not None and math.isfinite(value):
+                        errors[name, kappa] = abs(value) * 0.5 * trace.stderr / trace.value
+
+        if step is not None:
+            assert geometry is not None
+            descriptor = geometry.preconditioner.descriptor
+            eps = geometry.preconditioner.eps
+            beta2 = geometry.preconditioner.beta2
+            fraction = geometry.preconditioner.capped_fraction()
+            # Replay is complete. Do not retain the diagonal alongside theta_{t+1}.
+            step.geometry = None
+            geometry = None
 
         requested = set(self.observables)
         need_loss = bool(requested & {"loss_change", "loss_change_residual"})
@@ -1384,6 +1543,7 @@ class Analyzer:
             for observable in self.observables:
                 if observable not in by_observable:
                     continue
+                alignment = observable in ALIGNMENT_OBSERVABLES
                 rows.append(
                     ResultRow(
                         checkpoint_id=ckpt_id,
@@ -1399,10 +1559,17 @@ class Analyzer:
                         # it came from; for the pair's two batches as a cross
                         # pair records them.
                         n_hutchinson=self.n_hutchinson,
-                        hutchinson_seed=None,
+                        hutchinson_seed=(
+                            _per_call_seed(self.seed, ckpt_id, name)
+                            if observable.startswith("kappa_P")
+                            else None
+                        ),
                         wallclock_s=None,
+                        undefined_reason=reasons.get((name, observable)),
                         preconditioner=(
-                            update.descriptor
+                            descriptor
+                            if alignment
+                            else update.descriptor
                             if observable in UPDATE_RESPONSE_OBSERVABLES + UPDATE_STEP_OBSERVABLES
                             else RAW_DESCRIPTOR
                         ),
@@ -1411,13 +1578,10 @@ class Analyzer:
                             self._chi_net_method_cache.get(name),
                         ),
                         n_ranks=n_ranks,
-                        # Not rows of a preconditioner P, whatever the descriptor
-                        # says about the update rule: the three P columns stay
-                        # null. Nothing here is sampled either.
-                        preconditioner_eps=None,
-                        preconditioner_beta2=None,
-                        preconditioner_capped_fraction=None,
-                        value_probe_stderr=None,
+                        preconditioner_eps=eps if alignment else None,
+                        preconditioner_beta2=beta2 if alignment else None,
+                        preconditioner_capped_fraction=fraction if alignment else None,
+                        value_probe_stderr=errors.get((name, observable)),
                         micro_batch_size=self.micro_batch_size,
                         hutchinson_distribution=_pair_label(
                             self._hutchinson_distribution_cache.get(update_name),
@@ -1489,17 +1653,12 @@ class Analyzer:
         n_hutchinson: int | None,
         hutchinson_seed: int | None,
         wallclock_s: float | None,
-        precond: Preconditioner | None = None,
-        delta_loss_p: float | None = None,
-        chi_net_p: float | None = None,
-        chi_pos_p_value: float | None = None,
-        delta_loss_p_capped: float | None = None,
-        chi_net_p_capped: float | None = None,
+        weighted: list[tuple[Preconditioner, _Trace]],
+        g_a: torch.Tensor,
+        g_b: torch.Tensor,
         chi_net_method: str | None = None,
         hutchinson_distribution: str | None = None,
         chi_net_stderr: float | None = None,
-        chi_net_p_stderr: float | None = None,
-        chi_net_p_capped_stderr: float | None = None,
     ) -> list[ResultRow]:
         # Stash the per-batch chi_loss / chi_net for the cross pair use.
         # Caches are eagerly initialized in __init__.
@@ -1510,12 +1669,6 @@ class Analyzer:
             if chi_net_method is not None:
                 self._chi_net_method_cache[batch_a] = chi_net_method
             self._hutchinson_distribution_cache[batch_a] = hutchinson_distribution
-            if chi_net_p is not None:
-                self._chi_net_p_cache[batch_a] = chi_net_p
-                self._chi_net_p_stderr_cache[batch_a] = chi_net_p_stderr
-            if chi_net_p_capped is not None:
-                self._chi_net_p_capped_cache[batch_a] = chi_net_p_capped
-                self._chi_net_p_capped_stderr_cache[batch_a] = chi_net_p_capped_stderr
 
         values: dict[str, float] = {
             "chi_loss": chi_loss,
@@ -1525,55 +1678,6 @@ class Analyzer:
             "delta_loss": delta_loss,
             "chi_pos": chi_pos_value,
         }
-        descriptors = dict.fromkeys(values, RAW_DESCRIPTOR)
-        if precond is not None:
-            if delta_loss_p is None or chi_net_p is None or chi_pos_p_value is None:
-                raise RuntimeError(
-                    "a preconditioner was configured but the preconditioned triple is "
-                    f"incomplete for ({batch_a!r}, {batch_b!r}): "
-                    f"delta_loss_P={delta_loss_p}, chi_net_P={chi_net_p}, "
-                    f"chi_pos_P={chi_pos_p_value}"
-                )
-            values["delta_loss_P"] = delta_loss_p
-            values["chi_net_P"] = chi_net_p
-            values["chi_pos_P"] = chi_pos_p_value
-            for name in P_OBSERVABLES:
-                descriptors[name] = precond.descriptor
-            if precond.ceiling is not None:
-                if delta_loss_p_capped is None or chi_net_p_capped is None:
-                    raise RuntimeError(
-                        f"preconditioner {precond.descriptor!r} has a ceiling but the capped "
-                        f"parts are missing for ({batch_a!r}, {batch_b!r}): "
-                        f"delta_loss_P_capped={delta_loss_p_capped}, "
-                        f"chi_net_P_capped={chi_net_p_capped}"
-                    )
-                values["delta_loss_P_capped"] = delta_loss_p_capped
-                values["chi_net_P_capped"] = chi_net_p_capped
-                for name in P_CAPPED_OBSERVABLES:
-                    descriptors[name] = precond.descriptor
-
-        # |chi_pos| <= 1 is a Cauchy-Schwarz consequence, so a violation is not a
-        # measurement — it is an inconsistency between the three components, and
-        # the only symptom a user ever gets. Warn rather than raise: chi_net is a
-        # stochastic estimate and a legitimate chi_pos near 1 can overshoot at
-        # small n_hutchinson, so refusing to publish would break honest runs.
-        for name in ("chi_pos", "chi_pos_P"):
-            value = values.get(name)
-            if value is not None and chi_pos_exceeds_cauchy_schwarz(value):
-                warnings.warn(
-                    f"{name} = {value:.6g} for ({batch_a!r}, {batch_b!r}) at checkpoint "
-                    f"{ckpt_id!r} is outside the [-1, 1] range the LNP definition "
-                    "guarantees. Cauchy-Schwarz makes that impossible for a consistent "
-                    "triple, so the three components are not describing the same loss. "
-                    "Most likely: loss_fn is not mean-reduced over the same valid tokens "
-                    "chi_loss normalizes by (a sum-reduced CE inflates chi_pos by the "
-                    "square of the valid-token count per micro-batch), or loss_fn's "
-                    "ignore_index differs from the analyzer's. "
-                    "A very small n_hutchinson can also overshoot legitimately.",
-                    UserWarning,
-                    stacklevel=2,
-                )
-
         # Standard error of each sampled value under the probe draw. ``chi_loss``
         # and ``delta_loss`` (and their P / capped forms) involve no probe and
         # get none. ``chi_net_normalized`` is ``chi_net`` divided by a constant.
@@ -1589,54 +1693,112 @@ class Analyzer:
             ),
             "chi_pos": _ratio_stderr(chi_pos_value, chi_net, chi_net_stderr),
         }
-        if precond is not None and chi_net_p is not None and chi_pos_p_value is not None:
-            stderrs["chi_net_P"] = chi_net_p_stderr
-            stderrs["chi_pos_P"] = _ratio_stderr(chi_pos_p_value, chi_net_p, chi_net_p_stderr)
-            stderrs["chi_net_P_capped"] = chi_net_p_capped_stderr
-        n_ranks = get_world_size()
-
-        rows: list[ResultRow] = []
-        for name in self.observables:
-            if name not in values:
-                # A P observable was requested but this checkpoint has no P (the
-                # factory declined — see the step-0 policy), or a capped row was
-                # requested for a P without a ceiling. Skipping the row is
-                # deliberate: emitting a raw-valued or 1/eps-valued row under the
-                # 'adamw' descriptor would be a wrong answer that looks plausible.
-                continue
-            # eps / beta2 of the P and the fraction of its coordinates at the
-            # ceiling go on the rows computed with it, not on the raw rows.
-            p_of_row = precond if descriptors[name] != RAW_DESCRIPTOR else None
-            rows.append(
-                ResultRow(
-                    checkpoint_id=ckpt_id,
-                    revision=revision,
-                    batch_a=batch_a,
-                    batch_b=batch_b,
-                    n_valid_a=n_valid_a,
-                    n_valid_b=n_valid_b,
-                    observable=name,
-                    value=float(values[name]),
-                    n_hutchinson=n_hutchinson,
-                    hutchinson_seed=hutchinson_seed,
-                    wallclock_s=wallclock_s,
-                    preconditioner=descriptors[name],
-                    chi_net_method=chi_net_method,
-                    n_ranks=n_ranks,
-                    preconditioner_eps=None if p_of_row is None else p_of_row.eps,
-                    preconditioner_beta2=None if p_of_row is None else p_of_row.beta2,
-                    preconditioner_capped_fraction=(
-                        None if p_of_row is None else p_of_row.capped_fraction()
-                    ),
-                    value_probe_stderr=stderrs.get(name),
-                    micro_batch_size=self.micro_batch_size,
-                    hutchinson_distribution=hutchinson_distribution,
+        entries: dict[str, list[tuple[float, float | None, Preconditioner | None]]] = {
+            name: [(value, stderrs.get(name), None)] for name, value in values.items()
+        }
+        positions = [("chi_pos", chi_pos_value)]
+        for p, trace in weighted:
+            product = (
+                delta_loss
+                if trace.identity
+                else float(
+                    weighted_sum_sq_fp64(g_a, p.diag)
+                    if batch_a == batch_b
+                    else weighted_dot_fp64(g_a, g_b, p.diag)
                 )
             )
+            position = float(chi_pos(product, chi_loss, trace.value))
+            positions.append(("chi_pos_P", position))
+            entries.setdefault("delta_loss_P", []).append((product, None, p))
+            entries.setdefault("chi_net_P", []).append((trace.value, trace.stderr, p))
+            entries.setdefault("chi_pos_P", []).append(
+                (position, _ratio_stderr(position, trace.value, trace.stderr), p)
+            )
+            if p.ceiling is not None:
+                if trace.capped is None:
+                    raise RuntimeError(f"missing capped trace for {p.descriptor}")
+                capped = (
+                    float(
+                        weighted_sum_sq_fp64(g_a, p.diag, min_weight=p.capped_weight_floor)
+                        if batch_a == batch_b
+                        else weighted_dot_fp64(g_a, g_b, p.diag, min_weight=p.capped_weight_floor)
+                    )
+                    if p.capped_fraction()
+                    else 0.0
+                )
+                entries.setdefault("delta_loss_P_capped", []).append((capped, None, p))
+                entries.setdefault("chi_net_P_capped", []).append(
+                    (trace.capped, trace.capped_stderr, p)
+                )
+
+        # |chi_pos| <= 1 is a Cauchy-Schwarz consequence, so a violation is not a
+        # measurement — it is an inconsistency between the three components, and
+        # the only symptom a user ever gets. Warn rather than raise: chi_net is a
+        # stochastic estimate and a legitimate chi_pos near 1 can overshoot at
+        # small n_hutchinson, so refusing to publish would break honest runs.
+        for name, value in positions:
+            if chi_pos_exceeds_cauchy_schwarz(value):
+                warnings.warn(
+                    f"{name} = {value:.6g} for ({batch_a!r}, {batch_b!r}) at checkpoint "
+                    f"{ckpt_id!r} is outside the [-1, 1] range the LNP definition "
+                    "guarantees. Cauchy-Schwarz makes that impossible for a consistent "
+                    "triple, so the three components are not describing the same loss. "
+                    "Most likely: loss_fn is not mean-reduced over the same valid tokens "
+                    "chi_loss normalizes by (a sum-reduced CE inflates chi_pos by the "
+                    "square of the valid-token count per micro-batch), or loss_fn's "
+                    "ignore_index differs from the analyzer's. "
+                    "A very small n_hutchinson can also overshoot legitimately.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+        n_ranks = get_world_size()
+        rows: list[ResultRow] = []
+        for name in self.observables:
+            for value, stderr, p_of_row in entries.get(name, []):
+                rows.append(
+                    ResultRow(
+                        checkpoint_id=ckpt_id,
+                        revision=revision,
+                        batch_a=batch_a,
+                        batch_b=batch_b,
+                        n_valid_a=n_valid_a,
+                        n_valid_b=n_valid_b,
+                        observable=name,
+                        value=float(value),
+                        n_hutchinson=n_hutchinson,
+                        hutchinson_seed=hutchinson_seed,
+                        wallclock_s=wallclock_s,
+                        preconditioner=RAW_DESCRIPTOR if p_of_row is None else p_of_row.descriptor,
+                        chi_net_method=chi_net_method,
+                        n_ranks=n_ranks,
+                        preconditioner_eps=None if p_of_row is None else p_of_row.eps,
+                        preconditioner_beta2=None if p_of_row is None else p_of_row.beta2,
+                        preconditioner_capped_fraction=(
+                            None if p_of_row is None else p_of_row.capped_fraction()
+                        ),
+                        value_probe_stderr=stderr,
+                        micro_batch_size=self.micro_batch_size,
+                        hutchinson_distribution=hutchinson_distribution,
+                    )
+                )
         return rows
 
 
 # ------------------------------------------------------------- helpers
+
+
+def _alignment_ratio(
+    change: float,
+    factors: dict[str, float],
+    reasons: dict[tuple[str, str], str],
+    key: tuple[str, str],
+) -> float:
+    for label, factor in factors.items():
+        if factor == 0:
+            reasons[key] = "zero_" + label
+            return math.nan
+    return change / math.prod(factors.values())
 
 
 def _normalize_preconditioner(
@@ -1764,7 +1926,7 @@ def _sqrt_optional(variance: float | None) -> float | None:
 
 def _all_reduce_optional(value: float | None, device: torch.device) -> float | None:
     """All-reduce-sum a per-rank partial that may be absent (on every rank alike)."""
-    return None if value is None else all_reduce_sum_scalar(value, device)
+    return value if value is None or not is_distributed() else all_reduce_sum_scalar(value, device)
 
 
 def _ratio_stderr(
@@ -1845,11 +2007,13 @@ def _should_offload_cross_grads(
     return (self_pair_bytes + coexisting_cached) > fraction * total_device_bytes
 
 
-def _zero_param_vector(params: list[torch.nn.Parameter], device: torch.device) -> torch.Tensor:
+def _zero_param_vector(
+    params: list[torch.nn.Parameter], device: torch.device, dtype: torch.dtype = torch.float32
+) -> torch.Tensor:
     sizes = [p.numel() for p in params]
     if not sizes:
         raise ValueError("model has no parameters")
-    return torch.zeros(sum(sizes), dtype=torch.float32, device=device)
+    return torch.zeros(sum(sizes), dtype=dtype, device=device)
 
 
 def _sum_sq_fp64(flat: torch.Tensor, chunk: int = 1 << 25) -> torch.Tensor:
@@ -1888,7 +2052,7 @@ def _add_grads_into_flat(
     for p, g in zip(params, grads, strict=False):
         n = p.numel()
         if g is not None:
-            flat[offset : offset + n] += g.detach().to(dtype=torch.float32).reshape(-1)
+            flat[offset : offset + n] += g.detach().to(dtype=flat.dtype).reshape(-1)
         offset += n
 
 
@@ -2201,6 +2365,7 @@ def analyze(
     observables: Sequence[str] | None = None,
     preconditioner: PreconditionerLike | None = None,
     update_response: UpdateResponseFactory | None = None,
+    step_alignment: bool = False,
     chi_net_method: str | None = None,
     n_hutchinson: int = 32,
     hutchinson_distribution: str = "rademacher",
@@ -2233,6 +2398,7 @@ def analyze(
         observables=observables,
         preconditioner=preconditioner,
         update_response=update_response,
+        step_alignment=step_alignment,
         chi_net_method=chi_net_method,
         n_hutchinson=n_hutchinson,
         hutchinson_distribution=hutchinson_distribution,

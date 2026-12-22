@@ -7,6 +7,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- `Analyzer` and `analyze()` accept `step_alignment=True` with `update_response`
+  to measure the replayed step's preconditioner, lengths and signed alignments,
+  including data-only variants. Stored and step diagonals share Hutchinson probes.
 - **Optimizer-aware measurement (preconditioned observables).** `Analyzer` / `analyze()` gained **`preconditioner`**
   (`None` | `"identity"` | `Preconditioner` | `callable(checkpoint_id)`). With a
   diagonal `P`, three more observables are measured on the effective kernel

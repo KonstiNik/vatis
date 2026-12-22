@@ -250,6 +250,23 @@ Three things to know before using it:
   `L_B(θ_{t+1}) − L_B(θ_t)` at a couple of steps with the whole model cast to
   fp64 and compare it with the `loss_change` row: their difference is the floor.
 
+### Step alignment
+
+Add `step_alignment=True` to the analyzer above to measure how the replayed
+step lines up with each evaluation gradient. This requires Hutchinson and a
+complete pre-step bundle for AdamW, Adam without decay, or SGD without decay
+(with or without momentum). Use a shared learning rate across groups and
+positive β₂ for Adam. One checkpoint suffices.
+
+The analyzer writes `update_norm`, `update_norm_Pinv`, `update_grad_cosine`
+and `kappa_P`, plus `_data` variants excluding direct AdamW decay. Negative
+alignment means descent to first order. The step's diagonal also gives
+`delta_loss_P`, `chi_net_P` and `chi_pos_P`, including at initialization.
+To compare both diagonals, also pass `preconditioner=source.preconditioner()`.
+**Include `preconditioner` in the pivot key** to separate the stored and step
+rows. See [Step alignment](docs/SPEC.md#step-alignment) for the formulas,
+additional columns and a pivot example.
+
 ## Output
 
 Long-format parquet: one row per `(checkpoint, batch_a, batch_b, preconditioner,

@@ -39,6 +39,36 @@ from vatis.core.probes import ProbeDistribution, make_probe, mask_probe
 from vatis.data.collate import iter_micro_batches
 
 
+class _WeightedTrace:
+    """One diagonal reduction of the shared probe gradients, including its spread."""
+
+    def __init__(self, p: Preconditioner, params: list[nn.Parameter], device: torch.device):
+        self.views = p.to(device=device).parameter_views(params)
+        self.total = torch.zeros((), dtype=torch.float64, device=device)
+        self.capped = torch.zeros_like(self.total) if p.ceiling is not None else None
+        self.floor = p.capped_weight_floor if p.capped_fraction() else None
+        self.variance = torch.zeros_like(self.total)
+        self.capped_variance = torch.zeros_like(self.total)
+
+    def start_micro(self) -> None:
+        self.spread = ProbeSpread(self.total.device)
+        self.capped_spread = ProbeSpread(self.total.device)
+
+    def add(self, grads: tuple[torch.Tensor | None, ...]) -> None:
+        device = self.total.device
+        q = weighted_sum_sq_grads(grads, self.views, device=device)
+        self.total += q
+        self.spread.add(q)
+        if self.capped is not None and self.floor is not None:
+            c = weighted_sum_sq_grads(grads, self.views, device=device, min_weight=self.floor)
+            self.capped += c
+            self.capped_spread.add(c)
+
+    def finish_micro(self) -> None:
+        self.variance = self.spread.add_variance_of_mean_to(self.variance)
+        self.capped_variance = self.capped_spread.add_variance_of_mean_to(self.capped_variance)
+
+
 class HutchinsonEstimator(ChiNetEstimator):
     """Plain Hutchinson trace estimator. The default; applies to every model.
 
@@ -73,25 +103,37 @@ class HutchinsonEstimator(ChiNetEstimator):
         generator: torch.Generator | None = None,
         preconditioner: Preconditioner | None = None,
     ) -> ChiNetResult:
+        return self.compute_many(
+            model,
+            batch,
+            forward_fn,
+            valid_mask_fn=valid_mask_fn,
+            params=params,
+            micro_batch_size=micro_batch_size,
+            generator=generator,
+            preconditioners=[preconditioner],
+        )[0]
+
+    def compute_many(
+        self,
+        model: nn.Module,
+        batch: Any,
+        forward_fn: ForwardFn,
+        *,
+        valid_mask_fn: ValidMaskFn,
+        params: list[torch.nn.Parameter],
+        micro_batch_size: int,
+        generator: torch.Generator | None,
+        preconditioners: list[Preconditioner | None],
+        output_dtype: torch.dtype = torch.float32,
+    ) -> list[ChiNetResult]:
+        """One result per requested P, sharing the raw estimate and all VJPs."""
         device = next(model.parameters()).device
         chi_net_acc = torch.zeros((), dtype=torch.float64, device=device)
-        # Preconditioned accumulator: only allocated when a P was supplied, so
-        # the raw path's arithmetic is untouched when it is not.
-        p_views: list[torch.Tensor] | None = None
-        chi_net_p_acc: torch.Tensor | None = None
-        # The part of the P estimate that comes from entries at P's ceiling: same
-        # VJPs again, with the weight zeroed below the ceiling. Skipped (and
-        # reported as exactly zero) when no entry is at the ceiling.
-        cap_floor: float | None = None
-        chi_net_p_capped_acc: torch.Tensor | None = None
-        if preconditioner is not None:
-            precond = preconditioner.to(device=device)
-            p_views = precond.parameter_views(params)
-            chi_net_p_acc = torch.zeros((), dtype=torch.float64, device=device)
-            if precond.ceiling is not None:
-                chi_net_p_capped_acc = torch.zeros((), dtype=torch.float64, device=device)
-                if precond.count_capped() > 0:
-                    cap_floor = precond.capped_weight_floor
+        weights = [
+            None if p is None else _WeightedTrace(p, params, device) for p in preconditioners
+        ]
+        active = [w for w in weights if w is not None]
         n_valid_total = 0
         n_backwards = 0
         # Estimated variance of each returned number under the probe draw: the
@@ -100,15 +142,13 @@ class HutchinsonEstimator(ChiNetEstimator):
         # probe per micro-batch leaves no spread to measure.
         estimate_var = self.n_hutchinson >= 2
         var_acc = torch.zeros((), dtype=torch.float64, device=device)
-        var_p_acc = torch.zeros((), dtype=torch.float64, device=device)
-        var_c_acc = torch.zeros((), dtype=torch.float64, device=device)
 
         # We loop over micro-batches; for each, draw n_hutchinson independent
         # probes. Each probe costs one backward through theta.
         for _start, _stop, micro in iter_micro_batches(batch, micro_batch_size):
             spread = ProbeSpread(device)
-            spread_p = ProbeSpread(device)
-            spread_c = ProbeSpread(device)
+            for w in active:
+                w.start_micro()
             # Forward once per probe (cannot reuse the graph because we want
             # independent random projections — and PyTorch builds a fresh
             # graph each forward anyway).
@@ -143,17 +183,8 @@ class HutchinsonEstimator(ChiNetEstimator):
                     grad_sq = grad_sq + (g.to(dtype=torch.float64) ** 2).sum()
                 chi_net_acc = chi_net_acc + grad_sq
                 spread.add(grad_sq)
-                if chi_net_p_acc is not None and p_views is not None:
-                    # Same gradient tuple, P-weighted: ||P^{1/2} (J^T v)||^2.
-                    grad_sq_p = weighted_sum_sq_grads(grads, p_views, device=device)
-                    chi_net_p_acc = chi_net_p_acc + grad_sq_p
-                    spread_p.add(grad_sq_p)
-                    if chi_net_p_capped_acc is not None and cap_floor is not None:
-                        grad_sq_c = weighted_sum_sq_grads(
-                            grads, p_views, device=device, min_weight=cap_floor
-                        )
-                        chi_net_p_capped_acc = chi_net_p_capped_acc + grad_sq_c
-                        spread_c.add(grad_sq_c)
+                for w in active:
+                    w.add(grads)
 
                 # Tally valid tokens once per probe? No — once per
                 # micro-batch. Use the first probe of the micro-batch.
@@ -168,36 +199,26 @@ class HutchinsonEstimator(ChiNetEstimator):
             # recorded nothing (no P; no entry at the ceiling, where the capped
             # part is exactly zero for every probe) adds zero.
             var_acc = spread.add_variance_of_mean_to(var_acc)
-            var_p_acc = spread_p.add_variance_of_mean_to(var_p_acc)
-            var_c_acc = spread_c.add_variance_of_mean_to(var_c_acc)
+            for w in active:
+                w.finish_micro()
 
-        # The Hutchinson estimator is unbiased for E[||J^T v||^2] = Tr(JJ^T)
-        # only after dividing by the number of probes per micro-batch.
-        chi_net = (chi_net_acc / float(self.n_hutchinson)).to(dtype=torch.float32)
-        chi_net_p = (
-            None
-            if chi_net_p_acc is None
-            else (chi_net_p_acc / float(self.n_hutchinson)).to(dtype=torch.float32)
-        )
-        chi_net_p_capped = (
-            None
-            if chi_net_p_capped_acc is None
-            else (chi_net_p_capped_acc / float(self.n_hutchinson)).to(dtype=torch.float32)
-        )
-
-        return ChiNetResult(
-            chi_net=chi_net,
-            n_backwards=n_backwards,
-            n_valid_tokens=n_valid_total,
-            extras={
-                "n_hutchinson": self.n_hutchinson,
-                "distribution": self.distribution,
-            },
-            chi_net_p=chi_net_p,
-            chi_net_p_capped=chi_net_p_capped,
-            chi_net_var=var_acc if estimate_var else None,
-            chi_net_p_var=(var_p_acc if estimate_var and chi_net_p_acc is not None else None),
-            chi_net_p_capped_var=(
-                var_c_acc if estimate_var and chi_net_p_capped_acc is not None else None
-            ),
-        )
+        n = self.n_hutchinson
+        chi_net = (chi_net_acc / n).to(output_dtype)
+        return [
+            ChiNetResult(
+                chi_net=chi_net,
+                n_backwards=n_backwards,
+                n_valid_tokens=n_valid_total,
+                extras={"n_hutchinson": n, "distribution": self.distribution},
+                chi_net_p=None if w is None else (w.total / n).to(output_dtype),
+                chi_net_p_capped=None
+                if w is None or w.capped is None
+                else (w.capped / n).to(output_dtype),
+                chi_net_var=var_acc if estimate_var else None,
+                chi_net_p_var=w.variance if estimate_var and w is not None else None,
+                chi_net_p_capped_var=w.capped_variance
+                if estimate_var and w is not None and w.capped is not None
+                else None,
+            )
+            for w in weights
+        ]

@@ -47,6 +47,8 @@ class WandbSink(ResultSink):
                 if r.batch_a == r.batch_b
                 else f"{r.batch_a}_x_{r.batch_b}/{r.observable}"
             )
+            if r.update_batch is not None:
+                metric += f"/{r.preconditioner}"
             self._wandb.log(
                 {metric: r.value, "checkpoint": r.checkpoint_id},
                 commit=False,

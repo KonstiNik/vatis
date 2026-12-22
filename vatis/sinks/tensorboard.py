@@ -41,6 +41,8 @@ class TensorBoardSink(ResultSink):
                 if r.batch_a == r.batch_b
                 else f"{r.batch_a}_x_{r.batch_b}/{r.observable}"
             )
+            if r.update_batch is not None:
+                tag += f"/{r.preconditioner}"
             step = _coerce_step(r.checkpoint_id, fallback=self._row_idx)
             self._writer.add_scalar(tag, r.value, global_step=step)
             self._row_idx += 1

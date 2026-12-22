@@ -1255,9 +1255,9 @@ class LocalBundleSource:
                 warnings.warn(
                     f"{checkpoint.identifier}: the saved optimizer state is empty "
                     f"({checkpoint.path / CHECKPOINT_OPTIM_FILE}), which is what a step-0 "
-                    "checkpoint looks like under pre-step semantics. No AdamW "
-                    "preconditioner exists there, so the delta_loss_P / chi_net_P / "
-                    "chi_pos_P rows are SKIPPED for this checkpoint (the raw rows are "
+                    "checkpoint looks like under pre-step semantics. No stored AdamW "
+                    "preconditioner exists there, so its delta_loss_P / chi_net_P / "
+                    "chi_pos_P rows are SKIPPED (raw and opt-in step P rows are "
                     "unaffected). P = 1/(sqrt(0) + eps) = 1/eps would be a garbage "
                     "preconditioner, and P = I would misreport the identity as 'adamw'.",
                     UserWarning,
@@ -2236,6 +2236,7 @@ def optimizer_update_from_state(
         family=ADAM_FAMILY if family == "adam" else SGD_FAMILY,
         hypers=hypers,
         step=step,
+        checkpoint_step=checkpoint_step,
         first_moment=first,
         second_moment=second,
         clip_grad_norm=clip_grad_norm,

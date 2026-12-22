@@ -672,6 +672,113 @@ round-off. The residual of the first SGD step is: the analyzer reported
 `−9.3e-9` on the held-out batch where the fp64 model gives `+1.2e-9` — numbers
 of that size are not reproducible and should be read as "below `1e-7`".
 
+#### Step alignment
+
+Use `step_alignment=True` with `Analyzer` or `analyze` on a complete pre-step
+bundle. The same clipping, parameter ordering, mask and replay requirements
+as for `update_response` apply. A successor is optional. Only Hutchinson is
+supported. Use AdamW, Adam with zero decay, or SGD with zero decay, including
+momentum SGD. Coupled decay can enter the saved buffer, so this mode rejects
+it. Alignment requires a shared rate across groups. The Adam diagonal requires
+positive β₂ and a gradient on every parameter in the global update batch.
+A zero gradient is valid. A missing gradient makes it ambiguous whether Adam
+updated that parameter's second moment. These restrictions apply only to
+alignment.
+
+```python
+analyzer = Analyzer(
+    eval_batches={"heldout": heldout, "train": source.batch_a_spec()},
+    cross_pairs=[("train", "heldout")],
+    update_response=source.update_response(),
+    step_alignment=True,
+    preconditioner=source.preconditioner(),  # optional stored P
+    sink="aligned.parquet",
+)
+analyzer.run(source.model_specs())
+```
+
+**One metric per update.** The analyzer matches the update batch A by its
+tensors, computes its token-weighted global gradient first, and determines the
+global clipping factor once. For Adam and AdamW it forms the diagonal
+`P = 1 / (sqrt(v_{t+1} / (1 − β₂^{t+1})) + ε)` with the clipped gradient.
+For SGD, `P = I`. The step uses the saved rate of each parameter group. The
+diagonal itself excludes the rate. Each probe B uses this same P, including
+when B is A. The analyzer rejects a batch with no valid tokens globally.
+
+The usual `chi_net_P`, `delta_loss_P`, `chi_pos_P` and applicable `*_capped`
+rows are written for every self and requested cross pair. They retain the
+usual gradients **before clipping**, normalization and cross-pair geometric
+means. Their descriptors are `adamw_step`, `adam_step` and `sgd_step`.
+The step diagonal exists even at step zero. Requesting the stored P adds
+its usual rows under its own descriptor and retains its usual restrictions,
+including the missing stored AdamW P at step zero. All diagonals share the
+very same probe gradients. Errors between these estimates can be correlated.
+
+**Signed alignment.** Let d be the sum of the gradient, momentum and decay
+updates from replay, learning rates and signs included. The `_data` variant
+of each row uses the sum of the gradient and momentum updates. This removes
+only direct decoupled weight decay. Both versions use the same P. Write
+`g_B = ∇L_B` before clipping and use the unnormalized self factors of B.
+
+| Observable | Pair | Value |
+|---|---|---|
+| `update_norm` | A,A | ‖d‖₂ |
+| `update_norm_Pinv` | A,A | √(dᵀ P⁻¹ d) |
+| `update_grad_cosine` | A,B | (g_Bᵀ d) / (‖g_B‖₂ ‖d‖₂) |
+| `kappa_P` | A,B | (g_Bᵀ d) / (√chi_loss(B,B) √chi_net_P(B,B) √(dᵀ P⁻¹ d)) |
+
+Both ratios use the signed first-order loss change. Negative means descent.
+A zero numerator remains zero when the denominator is positive. A zero
+denominator gives NaN and `undefined_reason` names the first vanishing
+factor (`zero_step`, `zero_probe_gradient`, `zero_probe_loss_signal` or
+`zero_probe_trace`). For a nonzero step proportional to −P g_A, the square
+of `kappa_P` on A equals `chi_pos_P(A,A)`. This identity need not hold on B.
+The exact trace bounds the magnitude of κ by one. A sampled trace can give
+a larger value, which is retained. The reported first-order probe standard
+error is `abs(κ) * stderr(trace) / (2 * trace)` for the step trace on B.
+It is null for one draw, undefined ratios and deterministic quantities.
+The κ rows record B's self-pair probe seed.
+
+**Cost and precision.** The extra reductions require no additional model
+forward or backward passes beyond update response. The analyzer keeps one
+additional fp64 diagonal for Adam and AdamW (8 bytes per parameter on
+the model device). It releases that diagonal before loading a successor.
+SGD reuses the raw trace and gradient products. The analyzer sums each
+step's parts before squaring, reduces lengths in fp64 in chunks and
+never keeps a separate full-size step vector. Use
+`cross_grad_storage="cpu"` to offload cached gradients. For an all-fp64
+model in this mode the flat gradient, loss signal and trace outputs also
+retain fp64 precision. Other models use the usual fp32 buffers.
+
+**Reading results.** The step P and alignment rows carry the step descriptor.
+Use the descriptor in the pivot because a pair can have two values for the
+same observable.
+
+```python
+from vatis.sinks import read_results
+
+df = read_results("aligned.parquet").to_pandas()
+wide = df.pivot(
+    index=["checkpoint_id", "revision", "batch_a", "batch_b"],
+    columns=["preconditioner", "observable"],
+    values="value",
+)
+```
+
+Three optional string columns accompany the usual columns on runs with
+alignment enabled. `update_batch` identifies A even on other pairs.
+`step_metadata` is JSON with the pre-step counter, optimizer descriptor,
+clipping threshold and factor, effective parameter groups and a zero-based
+group index per parameter in canonical order, dtypes, ignore index and base
+seed. For Adam, `bias_correction_step` records the saved counter t separately
+from the checkpoint index. The step uses exponent t+1. Equal hyperparameter
+sets share one group. Scalar ε and β₂ columns are null where groups disagree.
+Ceiling diagnostics require a shared positive ε. `undefined_reason` is null
+for defined values. The analyzer reserves these columns before streaming. When manually mixing rows in one `ParquetSink`,
+call `sink.enable_step_columns()` before the first flush. `read_results`
+preserves the extra columns and fills them with null for legacy files in a
+mixed read. With alignment disabled, the file schema stays unchanged.
+
 #### Reading the P rows
 
 - **`|chi_pos_P| ≤ 1` for any non-negative `P`**: `delta_loss_P` is an inner
@@ -688,7 +795,7 @@ of that size are not reproducible and should be read as "below `1e-7`".
   each run went.
 - **`sgd` rows equal the raw rows by construction** (`P = I`); they carry no
   information beyond them.
-- **No standard error is reported.** `chi_net_P` comes from the same probes as
+- **Probe standard errors are reported with two or more draws.** `chi_net_P` comes from the same probes as
   `chi_net` and is typically the noisier of the two, because `P` is very
   uneven and a few heavily weighted coordinates carry much of the estimate.
 
@@ -1374,9 +1481,9 @@ three parts, and the step rows) carry the update rule's descriptor in the
 `"none"`. A pair that has only these rows (the update batch against an eval
 batch that is not in `cross_pairs`) pivots to a line with empty `chi_*` cells.
 
-The observable names already tell the raw and the preconditioned values apart,
-so the usual way to read a file is one pivot, which puts everything measured for
-a checkpoint and batch pair on one line:
+With step alignment disabled, a single pivot puts each checkpoint and batch
+pair on one line. For files with step alignment enabled, use the two-column
+pivot and optional columns described in [Step alignment](#step-alignment).
 
 ```python
 import pandas as pd
@@ -1451,8 +1558,7 @@ values no probe enters, so that any subset of a file still says which run it
 came from. A cross pair carries the values of its two batches; the micro-batch
 size and the distribution are settings of the whole run and therefore the same
 for both (only the estimator can differ between the batches of a pair, see
-above). The three `preconditioner_*` columns are on the `_P` / `_P_capped` rows
-only, and `value_probe_stderr` on the sampled rows only.
+above). The three `preconditioner_*` columns are on the `_P` / `_P_capped` and optional alignment rows, and `value_probe_stderr` on the sampled rows only.
 
 **The rows of the step that was taken** (`loss_change_first_order` and its
 `_grad` / `_hist` / `_wd` / `_weights`, `loss_change`, `loss_change_residual`,
@@ -1480,15 +1586,15 @@ and the step rows `update_lr`, `update_lr_min`, `update_lr_max`,
   — they may differ between parameter groups, and a reader filtering on those
   columns would otherwise take these rows for P rows. The three
   `preconditioner_*` columns are null on every row of the step that was taken.
-- **Selecting the rows of a `P`.** By observable name (`_P`, `_P_capped`), by
+- **Selecting the rows of a `P` with alignment disabled.** By observable name (`_P`, `_P_capped`), by
   the exact descriptor (`preconditioner == "adamw"`), or by a non-null
   `preconditioner_eps`: on a file that holds both kinds of rows the three give
   the same rows, and none of them is a row of the step that was taken.
   `preconditioner != "none"` alone does **not** select P rows any more: it is
   also true for rows tagged with an update rule.
 
-The bias-correction step `t` of an AdamW `P` and the number of sequences in a
-batch are not recorded in the file.
+The optional alignment metadata records the pre-step counter. Batch sizes in
+sequences are omitted.
 
 #### Standard error of the sampled values (`value_probe_stderr`)
 

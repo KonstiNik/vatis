@@ -118,6 +118,8 @@ def _run_ddp_rows(
     ceiling: bool = False,
     duplicate_half: bool = False,
     update_response: bool = False,
+    step_alignment: bool = False,
+    mask_last_shard: bool = False,
     adamw: bool = False,
     micro_batch_size: int | None = None,
     distribution: str | None = None,
@@ -154,6 +156,10 @@ def _run_ddp_rows(
         cmd.append("--ceiling")
     if duplicate_half:
         cmd.append("--duplicate-half")
+    if mask_last_shard:
+        cmd.append("--mask-last-shard")
+    if step_alignment:
+        cmd.append("--step-alignment")
     if update_response:
         cmd.append("--update-response")
     if adamw:
@@ -948,3 +954,66 @@ def test_ddp_rows_of_the_step_taken_follow_the_column_rule(tmp_path: Path) -> No
         assert by_name == by_descriptor == by_eps and by_name, rank
         assert all(rows[i]["preconditioner_eps"] == ADAMW_EPS for i in by_name), rank
         assert not any(rows[i]["observable"] in mine_names for i in by_name), rank
+
+
+@pytest.mark.parametrize(("size", "micro", "mask_last"), [(5, 1, False), (8, 2, True)])
+def test_ddp_alignment_uses_global_clipped_gradient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int, micro: int, mask_last: bool
+) -> None:
+    ranks = _run_ddp_rows(
+        tmp_path / "aligned.json",
+        seed=0,
+        batch_size=size,
+        n_h=2,
+        method="hutchinson",
+        pin_probes=True,
+        preconditioner=True,
+        adamw=True,
+        update_response=True,
+        step_alignment=True,
+        micro_batch_size=micro,
+        mask_last_shard=mask_last,
+    )
+    monkeypatch.setattr(hutch_mod, "make_probe", ShapeKeyedProbe(4242))
+    torch.manual_seed(0)
+    model = TinyTransformer().eval()
+    bundle = ModelBundle(
+        model=model,
+        params=list(model.parameters()),
+        forward_fn=lambda m, b: m(b["input_ids"]),
+        loss_fn=causal_lm_loss,
+        valid_mask_fn=causal_lm_valid_mask,
+        identifier="toy@step0",
+    )
+    batches = {
+        name: make_tiny_lm_batch(batch_size=size, seed=seed, pad_fraction=0.25, device="cpu")
+        for seed, name in enumerate(("val", "other"))
+    }
+    if mask_last:
+        batches["val"]["labels"][size // 2 :] = -100
+    update = update_response_setup(bundle, batches["val"])
+    result = analyze(
+        model=bundle,
+        revisions=["step0"],
+        eval_batches=batches,
+        update_response=lambda _: update,
+        step_alignment=True,
+        preconditioner=adamw_preconditioner(sum(p.numel() for p in bundle.params)),
+        cross_pairs=[("val", "other")],
+        n_hutchinson=2,
+        micro_batch_size=micro,
+    )[0]
+    expected = {
+        (r.batch_a, r.batch_b, r.observable): r.value
+        for r in result.rows
+        if r.preconditioner == "adamw_step"
+    }
+    assert ("val", "other", "kappa_P") in expected
+    for rows in ranks:
+        assert 0 < next(r["value"] for r in rows if r["observable"] == "update_clip_factor") < 1
+        actual = {
+            (r["batch_a"], r["batch_b"], r["observable"]): r["value"]
+            for r in rows
+            if r["preconditioner"] == "adamw_step"
+        }
+        assert actual == pytest.approx(expected, rel=3e-6, abs=1e-10)

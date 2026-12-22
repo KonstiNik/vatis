@@ -64,6 +64,8 @@ from typing import Any
 
 import torch
 
+from vatis.core.preconditioner import Preconditioner
+
 # Chunk size of the fp64 reductions, as in :mod:`vatis.core.preconditioner`. It is
 # read when a reduction runs (a ``chunk`` argument of ``None`` means "this
 # value"), so a test can lower it and watch the very calls the analyzer makes.
@@ -177,6 +179,24 @@ class UpdateResponseTerms:
         return self.grad + self.hist + self.wd
 
 
+@dataclass(frozen=True)
+class StepGeometry:
+    """The global clip factor and P used by one specific update batch."""
+
+    clip: float
+    preconditioner: Preconditioner
+
+
+@dataclass(frozen=True)
+class StepNorms:
+    """Lengths of the full step and of its gradient plus momentum part."""
+
+    full: float
+    full_pinv: float
+    data: float
+    data_pinv: float
+
+
 @dataclass(frozen=True, eq=False)
 class OptimizerUpdate:
     """The update one optimizer step applied, as a rule that can be evaluated.
@@ -218,6 +238,9 @@ class OptimizerUpdate:
     descriptor: str = "update"
     update_batch: Any = None
     next_weights: Callable[[], Any] | None = None
+    # SGD has no saved step counter. Keep its checkpoint index separate from
+    # the bias-correction counter, which remains zero for SGD.
+    checkpoint_step: int | None = None
 
     def __post_init__(self) -> None:
         if self.family not in (ADAM_FAMILY, SGD_FAMILY):
@@ -318,6 +341,9 @@ class OptimizerUpdate:
             ValueError: a size mismatch, or a parameter named in ``no_gradient``
                 whose rebuilt update is not zero.
         """
+        yield from self._iter_parts(grad_update, params, chunk, no_gradient, None)
+
+    def _validate_inputs(self, grad_update: torch.Tensor, params: Sequence[torch.Tensor]) -> None:
         if grad_update.ndim != 1:
             raise ValueError(
                 f"grad_update must be a flat vector, got shape {tuple(grad_update.shape)}"
@@ -345,9 +371,89 @@ class OptimizerUpdate:
                         f"{name}[{index}] has {state.numel()} elements, parameter {index} "
                         f"has {p.numel()}"
                     )
+
+    def step_descriptor(self) -> str:
+        """Check static alignment requirements before running the model."""
+        low, high = self.learning_rates()
+        if low != high:
+            raise ValueError(
+                "step alignment requires one shared learning rate across parameter groups"
+            )
+        if any(
+            h.weight_decay and not (isinstance(h, AdamHyper) and h.decoupled_weight_decay)
+            for h in self.hypers
+        ):
+            raise ValueError("step alignment does not support coupled weight decay")
+        if self.family == SGD_FAMILY:
+            return "sgd_step"
+        if any(isinstance(h, AdamHyper) and h.beta2 == 0.0 for h in self.hypers):
+            raise ValueError("step alignment requires positive Adam beta2")
+        if self.second_moment is not None and any(v is None for v in self.second_moment):
+            raise ValueError("Adam needs a second moment for every parameter")
+        # Bundles name the optimizer even with zero decay, where the actual
+        # updates coincide. For a hand-built rule use its explicit decay mode.
+        if self.descriptor in ("adam_update", "adamw_update"):
+            descriptor = self.descriptor.removesuffix("_update") + "_step"
+        else:
+            decoupled = any(
+                isinstance(h, AdamHyper) and h.decoupled_weight_decay for h in self.hypers
+            )
+            descriptor = "adamw_step" if decoupled else "adam_step"
+        return descriptor
+
+    def prepare_step(
+        self, grad_update: torch.Tensor, params: Sequence[torch.Tensor]
+    ) -> StepGeometry:
+        """Freeze P after the global gradient clip, before measuring any trace.
+
+        The diagonal stays in fp64 so replay and trace reductions see exactly
+        the same weights. Identical eps across groups permits ceiling diagnostics.
+        """
+        self._validate_inputs(grad_update, params)
+        descriptor = self.step_descriptor()
+        clip = self.clip_coefficient(grad_update)
+        if self.family == SGD_FAMILY:
+            # Broadcast a single scalar. No resident parameter-sized vector.
+            ones = grad_update.new_ones(()).expand_as(grad_update)
+            return StepGeometry(clip, Preconditioner(ones, descriptor))
+
+        diag = torch.empty_like(grad_update, dtype=torch.float64)
+        offset = 0
+        epsilons: set[float] = set()
+        betas: set[float] = set()
+        for index, (param, h) in enumerate(zip(params, self.hypers, strict=True)):
+            assert isinstance(h, AdamHyper)
+            epsilons.add(h.eps)
+            betas.add(h.beta2)
+            v = None if self.second_moment is None else self.second_moment[index].reshape(-1)
+            for lo in range(0, param.numel(), _CHUNK):
+                hi = min(lo + _CHUNK, param.numel())
+                region = slice(offset + lo, offset + hi)
+                g = grad_update[region].double() * clip
+                saved = None if v is None else v[lo:hi].to(diag)
+                diag[region] = _adam_diagonal(h, self.step + 1, g, saved)
+            offset += param.numel()
+        eps = next(iter(epsilons)) if len(epsilons) == 1 else None
+        beta2 = next(iter(betas)) if len(betas) == 1 else None
+        precond = Preconditioner(
+            diag, descriptor, ceiling=1 / eps if eps else None, eps=eps, beta2=beta2
+        )
+        if not bool((diag > 0).all()):
+            raise ValueError("inverse-P lengths require a strictly positive step diagonal")
+        return StepGeometry(clip, precond)
+
+    def _iter_parts(
+        self,
+        grad_update: torch.Tensor,
+        params: Sequence[torch.Tensor],
+        chunk: int | None,
+        no_gradient: Mapping[int, str] | None,
+        geometry: StepGeometry | None,
+    ) -> Iterator[tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        self._validate_inputs(grad_update, params)
         device = grad_update.device
         chunk = _CHUNK if chunk is None else chunk
-        clip = self.clip_coefficient(grad_update)
+        clip = self.clip_coefficient(grad_update) if geometry is None else geometry.clip
         offset = 0
         for index, p in enumerate(params):
             n = int(p.numel())
@@ -362,10 +468,19 @@ class OptimizerUpdate:
                     g = g * clip
                 theta = theta_flat[lo:hi].to(dtype=torch.float64, device=device)
                 m = None if first is None else first[lo:hi].to(dtype=torch.float64, device=device)
-                v = None if second is None else second[lo:hi].to(dtype=torch.float64, device=device)
+                v = (
+                    None
+                    if second is None or geometry is not None
+                    else second[lo:hi].to(dtype=torch.float64, device=device)
+                )
                 hyper = self.hypers[index]
                 if isinstance(hyper, AdamHyper):
-                    parts = _adam_parts(hyper, int(self.step), g, theta, m, v)
+                    diag = (
+                        None
+                        if geometry is None
+                        else geometry.preconditioner.diag[offset + lo : offset + hi].to(device)
+                    )
+                    parts = _adam_parts(hyper, int(self.step), g, theta, m, v, diag)
                 else:
                     parts = _sgd_parts(hyper, g, theta, m)
                 if no_gradient is not None and index in no_gradient:
@@ -435,6 +550,30 @@ class OptimizerUpdate:
                 ``eps = 0`` on a coordinate whose second moment is zero, where
                 the optimizer's own update is ``0 / 0``).
         """
+        return self._response(grad_update, grads_eval, params, no_gradient, None)[0]
+
+    def response_with_norms(
+        self,
+        grad_update: torch.Tensor,
+        grads_eval: Mapping[str, torch.Tensor],
+        params: Sequence[torch.Tensor],
+        geometry: StepGeometry,
+        *,
+        no_gradient: Mapping[int, str] | None = None,
+    ) -> tuple[dict[str, UpdateResponseTerms], StepNorms]:
+        """Replay with the geometry prepared from this very gradient and state."""
+        terms, norms = self._response(grad_update, grads_eval, params, no_gradient, geometry)
+        assert norms is not None
+        return terms, norms
+
+    def _response(
+        self,
+        grad_update: torch.Tensor,
+        grads_eval: Mapping[str, torch.Tensor],
+        params: Sequence[torch.Tensor],
+        no_gradient: Mapping[int, str] | None,
+        geometry: StepGeometry | None,
+    ) -> tuple[dict[str, UpdateResponseTerms], StepNorms | None]:
         for name, g in grads_eval.items():
             if g.numel() != grad_update.numel():
                 raise ValueError(
@@ -443,9 +582,18 @@ class OptimizerUpdate:
                 )
         device = grad_update.device
         sums = {name: torch.zeros(3, dtype=torch.float64, device=device) for name in grads_eval}
-        for start, stop, d_grad, d_hist, d_wd in self.iter_parts(
-            grad_update, params, no_gradient=no_gradient
+        lengths = torch.zeros(4, dtype=torch.float64, device=device) if geometry else None
+        for start, stop, d_grad, d_hist, d_wd in self._iter_parts(
+            grad_update, params, None, no_gradient, geometry
         ):
+            if lengths is not None and geometry is not None:
+                # Add first. Squaring the parts separately would lose cancellation.
+                data = d_grad + d_hist
+                diag = geometry.preconditioner.diag[start:stop].to(device)
+                for i, vector in ((0, data + d_wd), (2, data)):
+                    squared = vector.square()
+                    lengths[i] += squared.sum()
+                    lengths[i + 1] += (squared / diag).sum()
             for name, g in grads_eval.items():
                 ge = g[start:stop].to(dtype=torch.float64, device=device)
                 acc = sums[name]
@@ -462,10 +610,27 @@ class OptimizerUpdate:
                     "update (eps = 0 with a zero second moment gives 0 / 0)"
                 )
             out[name] = UpdateResponseTerms(grad=grad, hist=hist, wd=wd)
-        return out
+        if lengths is None:
+            return out, None
+        if not bool(torch.isfinite(lengths).all()):
+            raise ValueError("non-finite step norm")
+        return out, StepNorms(*lengths.sqrt().tolist())
 
 
 # ------------------------------------------------------------------ the rules
+
+
+def _adam_diagonal(
+    hyper: AdamHyper, exponent: int, g_eff: torch.Tensor, v: torch.Tensor | None
+) -> torch.Tensor:
+    """P after incorporating the effective gradient, with t+1 bias correction."""
+    bias2 = 1.0 - hyper.beta2**exponent
+    if not bias2 > 0.0:
+        raise ValueError(f"Adam bias correction underflowed at update {exponent}")
+    second = (1.0 - hyper.beta2) * g_eff * g_eff
+    if v is not None:
+        second = second + hyper.beta2 * v
+    return 1.0 / ((second / bias2).sqrt() + hyper.eps)
 
 
 def _adam_parts(
@@ -475,6 +640,7 @@ def _adam_parts(
     theta: torch.Tensor,
     m: torch.Tensor | None,
     v: torch.Tensor | None,
+    precond: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The three parts of one Adam / AdamW update on a chunk (all fp64)."""
     # The step being described is update number ``step + 1``: both bias
@@ -482,8 +648,7 @@ def _adam_parts(
     # already absorbed this step's gradient.
     exponent = step + 1
     bias1 = 1.0 - hyper.beta1**exponent
-    bias2 = 1.0 - hyper.beta2**exponent
-    if not (bias1 > 0.0 and bias2 > 0.0):
+    if not bias1 > 0.0:
         raise ValueError(
             f"Adam bias correction underflowed (beta1={hyper.beta1}, beta2={hyper.beta2}, "
             f"update number {exponent})"
@@ -491,10 +656,8 @@ def _adam_parts(
     decay = hyper.weight_decay * theta
     coupled = not hyper.decoupled_weight_decay and hyper.weight_decay != 0.0
     g_eff = g + decay if coupled else g
-    second = (1.0 - hyper.beta2) * g_eff * g_eff
-    if v is not None:
-        second = second + hyper.beta2 * v
-    precond = 1.0 / ((second / bias2).sqrt() + hyper.eps)
+    if precond is None:
+        precond = _adam_diagonal(hyper, exponent, g_eff, v)
     scale = hyper.lr / bias1
     d_grad = (-scale * (1.0 - hyper.beta1)) * precond * g
     d_hist = torch.zeros_like(g) if m is None else (-scale * hyper.beta1) * precond * m
