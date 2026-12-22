@@ -447,7 +447,8 @@ def test_the_reductions_the_analyzer_calls_allocate_per_chunk_not_per_model(
 ) -> None:
     """``response``, ``clip_coefficient`` and ``weight_delta_dot_fp64``, called as
     the analyzer calls them (without a ``chunk`` argument), on a model of 64
-    chunks.
+    chunks. For AdamW, also measure the history products with decay after
+    preparing the shared step diagonal.
 
     The module's chunk size is lowered for the test, so that the calls
     themselves are watched and not a re-implementation of their loops. Pinned:
@@ -500,6 +501,11 @@ def test_the_reductions_the_analyzer_calls_allocate_per_chunk_not_per_model(
         "clip_coefficient": lambda: rule.clip_coefficient(grad),
         "weight_delta_dot_fp64": lambda: weight_delta_dot_fp64(grad, params_after, params),
     }
+    if rule_name == "adamw":
+        geometry = rule.prepare_step(grad, params)
+        calls["history_with_decay"] = lambda: rule.measure_history_products(
+            grad, grads_eval, params, geometry, include_weight_decay=True
+        )
     measured = {name: _allocations(call) for name, call in calls.items()}
     for name, (largest, peak) in measured.items():
         assert largest < 2 * fp64_chunk, (name, largest / fp64_chunk)

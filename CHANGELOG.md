@@ -7,6 +7,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- `HistoryKernel(..., include_weight_decay=True)` reports the signed
+  decoupled decay response, its size and full-step positions alongside
+  the data history. All four methods reuse the same target products.
 - Optional `history=HistoryKernel(...)` with step alignment measures the
   data update's virtual batch using the target step P. Includes full, current,
   frozen and partial history, optional gradient coherence, a lightweight lag

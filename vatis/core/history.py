@@ -9,9 +9,16 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
-from vatis.core.update_response import ADAM_FAMILY, SGD_FAMILY, AdamHyper, OptimizerUpdate, SGDHyper
+from vatis.core.update_response import (
+    ADAM_FAMILY,
+    SGD_FAMILY,
+    AdamHyper,
+    DecayProducts,
+    OptimizerUpdate,
+    SGDHyper,
+)
 
 
 @dataclass(frozen=True)
@@ -31,8 +38,12 @@ class Schedule:
             raise ValueError("expected SGD momentum in [0, 1] or Adam beta1 in [0, 1)")
 
     @classmethod
-    def from_update(cls, update: OptimizerUpdate) -> Schedule:
+    def from_update(
+        cls, update: OptimizerUpdate, *, include_weight_decay: bool = False
+    ) -> Schedule:
         update.step_descriptor()
+        if include_weight_decay and any(h.weight_decay < 0 for h in update.hypers):
+            raise ValueError("history requires nonnegative weight decay")
         t = update.checkpoint_step
         if update.family == ADAM_FAMILY:
             if t is not None and t != update.step:
@@ -150,6 +161,8 @@ class HistoryResult:
     cross: dict[str, float]
     undefined: dict[str, str]
     metadata: dict[str, object]
+    cross_wd: dict[str, float] = field(default_factory=dict)
+    decay_cross: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -164,6 +177,7 @@ class HistoryMeasurements:
     observed: tuple[Measurement, ...]
     fresh: tuple[Measurement, ...] = ()
     provenance: dict[str, object] | None = None
+    decay: DecayProducts | None = None
 
     def __post_init__(self) -> None:
         if not self.observed or len(self.observed) > self.schedule.last_lag + 1:
@@ -177,6 +191,17 @@ class HistoryMeasurements:
             raise ValueError("fresh batches need distinct IDs and no source step")
         if not math.isfinite(self.energy) or self.energy < 0:
             raise ValueError("expected finite nonnegative energy")
+        if self.decay is not None:
+            if self.decay.response.keys() != self.probes.keys():
+                raise ValueError("decay responses must cover exactly the history probes")
+            if self.schedule.family == SGD_FAMILY and self.decay.q:
+                raise ValueError("SGD does not support decoupled weight decay")
+            if self.decay.q == 0 and (
+                self.decay.full_energy != self.energy
+                or any(self.decay.response.values())
+                or any(self.decay.full_response[k] != p.response for k, p in self.probes.items())
+            ):
+                raise ValueError("zero decay must preserve the data products")
         for p in self.probes.values():
             if (
                 (
@@ -191,12 +216,17 @@ class HistoryMeasurements:
                 raise ValueError("invalid probe factors")
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), separators=(",", ":"), allow_nan=False)
+        data = asdict(self)
+        if self.decay is None:
+            del data["decay"]
+        return json.dumps(data, separators=(",", ":"), allow_nan=False)
 
     @classmethod
     def from_json(cls, data: str) -> HistoryMeasurements:
         raw = json.loads(data)
         raw["schedule"] = Schedule(**raw["schedule"])
+        if raw.get("decay") is not None:
+            raw["decay"] = DecayProducts(**raw["decay"])
         raw["probes"] = {k: Probe(**v) for k, v in raw["probes"].items()}
         for name in ("observed", "fresh"):
             raw[name] = tuple(Measurement(**v) for v in raw[name])
@@ -297,4 +327,46 @@ class HistoryMeasurements:
             "schedule": asdict(s),
             "assumptions": "constant momentum, zero initial state, no skipped updates or resets",
         }
-        return HistoryResult(values, cross, reasons, metadata)
+        decay = self.decay
+        if decay is None:
+            return HistoryResult(values, cross, reasons, metadata)
+
+        # The single extra row is balanced against this reduction's L and N.
+        # Its minimum joint size is T + q for positive L and N. At q=0
+        # omit the row, preserving even the rounding of the data positions.
+        metadata["decay_normalization"] = "T+q"
+        size = math.sqrt(loss) * math.sqrt(net)
+        metadata["decay_row"] = "omitted" if not decay.q else "applied" if size else "undefined"
+        total = size + decay.q
+        values["decay_size"] = decay.q
+        values["history_energy_wd"] = decay.full_energy
+        values["decay_size_ratio"] = ratio(
+            "decay_size_ratio", decay.q, history_loss=math.sqrt(loss), history_trace=math.sqrt(net)
+        )
+        if not size or not decay.q:
+            values["history_pos_self_wd"] = values["history_pos_self"]
+            if "history_pos_self" in reasons:
+                reasons["history_pos_self_wd"] = reasons["history_pos_self"]
+        else:
+            values["history_pos_self_wd"] = ratio(
+                "history_pos_self_wd", decay.full_energy, augmented_energy=total * total
+            )
+        cross_wd = {}
+        decay_cross = {}
+        for name, p in self.probes.items():
+            probe_size = dict(
+                probe_loss_signal=math.sqrt(p.loss_size), probe_trace=math.sqrt(p.net_size_P)
+            )
+            decay_cross[name] = ratio(
+                f"decay_pos_cross/{name}", decay.response[name], decay_size=decay.q, **probe_size
+            )
+            key = f"history_pos_cross_wd/{name}"
+            if not size or not decay.q:
+                cross_wd[name] = cross[name]
+                if f"history_pos_cross/{name}" in reasons:
+                    reasons[key] = reasons[f"history_pos_cross/{name}"]
+            else:
+                cross_wd[name] = ratio(
+                    key, decay.full_response[name], augmented_size=total, **probe_size
+                )
+        return HistoryResult(values, cross, reasons, metadata, cross_wd, decay_cross)

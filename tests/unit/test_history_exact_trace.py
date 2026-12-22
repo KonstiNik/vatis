@@ -7,6 +7,7 @@ history quadratic form still has cross terms.
 """
 
 import json
+import math
 import weakref
 
 import numpy as np
@@ -39,9 +40,16 @@ def _statistics(w, tokens, p):
     return g, u.square().sum(), (4 * w[src].square() * p[src]).sum()
 
 
-@pytest.mark.parametrize("adam", [False, True], ids=["sgd_momentum", "adamw"])
+@pytest.mark.parametrize(
+    ("adam", "rate"),
+    [(False, 0.0), (True, 0.0), (True, 0.2)],
+    ids=["sgd_momentum", "adamw_no_decay", "adamw"],
+)
 @pytest.mark.parametrize("zero_lr", [False, True])
-def test_native_target_with_only_weights_and_batches_at_past_steps(tmp_path, adam, zero_lr):
+@pytest.mark.parametrize("include_decay", [False, True])
+def test_native_target_with_only_weights_and_batches_at_past_steps(
+    tmp_path, adam, rate, zero_lr, include_decay
+):
     """No earlier optimizer states or successor, with unrelated U,V eval batches."""
     tokens = torch.tensor([[[1, 2, 3], [4, 5, 0]], [[5, 2, 1], [4, 3, 5]], [[2, 5, 1], [3, 4, 0]]])
     t = len(tokens) - 1
@@ -49,7 +57,7 @@ def test_native_target_with_only_weights_and_batches_at_past_steps(tmp_path, ada
     model = _SquaredLookup()
     if adam:
         opt = torch.optim.AdamW(
-            model.parameters(), lr=0.03, betas=(beta, 0.94), eps=0.002, weight_decay=0.2
+            model.parameters(), lr=0.03, betas=(beta, 0.94), eps=0.002, weight_decay=rate
         )
     else:
         opt = torch.optim.SGD(model.parameters(), lr=0.15, momentum=beta)
@@ -132,7 +140,9 @@ def test_native_target_with_only_weights_and_batches_at_past_steps(tmp_path, ada
         cross_pairs=[("U", "V")],
         update_response=src.update_response(realized=False),
         step_alignment=True,
-        history=HistoryKernel("full", source=src, coherence=True),
+        history=HistoryKernel(
+            "full", source=src, coherence=True, include_weight_decay=include_decay
+        ),
         n_hutchinson=1,
         micro_batch_size=1,
         dtype="fp32",
@@ -147,6 +157,7 @@ def test_native_target_with_only_weights_and_batches_at_past_steps(tmp_path, ada
     ]
     assert pair.value == pytest.approx(float(cross), rel=1e-5, abs=1e-8)
     observed = {(r.observable, r.batch_b): r.value for r in result.rows if r.batch_a == "T"}
+    assert 0 < observed["update_clip_factor", "T"] < 1
     expected = {
         "history_energy": energy,
         "history_grad_sq_P": grad_size,
@@ -156,6 +167,29 @@ def test_native_target_with_only_weights_and_batches_at_past_steps(tmp_path, ada
         "history_pos_self": energy / (loss_size * trace),
         "history_coherence": energy / (gain * grad_size),
     }
+    if include_decay:
+        # Direct decay uses only the target weights. Its contribution is
+        # neither clipped nor averaged with past batches.
+        decay = rate * weights[-1]
+        q = (decay / p.sqrt()).norm()
+        budget = (loss_size * trace).sqrt()
+        direction = p * h + decay
+        full_energy = (direction / p.sqrt()).square().sum()
+        expected.update(
+            decay_size=q,
+            decay_size_ratio=q / budget,
+            history_energy_wd=full_energy,
+            history_pos_self_wd=full_energy / (budget + q).square(),
+        )
+        if rate == 0:
+            assert observed["history_pos_self_wd", "T"] == observed["history_pos_self", "T"]
+            ratios = [r for r in result.rows if r.observable == "decay_pos_cross"]
+            assert len(ratios) == 3
+            assert all(
+                math.isnan(r.value) and r.undefined_reason == "zero_decay_size" for r in ratios
+            )
+    else:
+        assert ("history_pos_self_wd", "T") not in observed
     for key, value in expected.items():
         assert observed[key, "T"] == pytest.approx(float(value), rel=1e-5, abs=1e-8)
     for probe, ids in {**inputs, "T": tokens[-1]}.items():
@@ -168,3 +202,22 @@ def test_native_target_with_only_weights_and_batches_at_past_steps(tmp_path, ada
         assert observed["history_pos_cross", probe] == pytest.approx(
             float(position), rel=1e-5, abs=1e-8
         )
+        if include_decay:
+            probe_size = (size * net).sqrt()
+            signed = (g * decay).sum()
+            total = (g * direction).sum()
+            augmented = total / (probe_size * (budget + q))
+            for name, value in (
+                ("decay_response", signed),
+                ("history_response_wd", total),
+                ("history_pos_cross_wd", augmented),
+            ):
+                assert observed[name, probe] == pytest.approx(float(value), rel=1e-5, abs=1e-8)
+            if rate:
+                assert observed["decay_pos_cross", probe] == pytest.approx(
+                    float(signed / (probe_size * q)), rel=1e-5, abs=1e-8
+                )
+            else:
+                assert (
+                    observed["history_pos_cross_wd", probe] == observed["history_pos_cross", probe]
+                )

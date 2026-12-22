@@ -350,6 +350,7 @@ def main() -> int:
                     )
                 },
                 coherence=True,
+                include_weight_decay=True,
             )
             if args.step_alignment
             else None,

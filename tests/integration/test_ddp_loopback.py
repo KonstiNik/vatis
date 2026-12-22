@@ -1007,6 +1007,7 @@ def test_ddp_alignment_uses_global_clipped_gradient(
                 )
             },
             coherence=True,
+            include_weight_decay=True,
         ),
         preconditioner=adamw_preconditioner(sum(p.numel() for p in bundle.params)),
         cross_pairs=[("val", "other")],
@@ -1021,6 +1022,9 @@ def test_ddp_alignment_uses_global_clipped_gradient(
     assert ("val", "other", "kappa_P") in expected
     assert ("val", "other", "history_pos_cross") in expected
     assert ("val", "val", "history_coherence") in expected
+    assert ("val", "other", "history_pos_cross_wd") in expected
+    assert ("val", "val", "history_pos_self_wd") in expected
+    assert expected["val", "val", "decay_size_ratio"] > 0
     for rows in ranks:
         assert 0 < next(r["value"] for r in rows if r["observable"] == "update_clip_factor") < 1
         actual = {

@@ -283,6 +283,13 @@ retain the actual data moment. See [Offline history kernel](docs/SPEC.md#offline
 for frozen and partial estimates, assumptions and how to reuse the measured
 scalars. Include `history_method` in the key when comparing methods.
 
+Set `include_weight_decay=True` on any history method to report positions
+for the full AdamW step alongside the data positions. `decay_response`
+isolates the direct signed effect of shrinkage on each probe. Positive
+values predict descent for a positive learning rate. See
+[Decoupled weight decay](docs/SPEC.md#decoupled-weight-decay-in-the-history-kernel)
+for the single-row normalization and offline reductions.
+
 ## Output
 
 Long-format parquet: one row per `(checkpoint, batch_a, batch_b, preconditioner,

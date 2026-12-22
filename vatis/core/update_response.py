@@ -197,6 +197,28 @@ class StepNorms:
     data_pinv: float
 
 
+@dataclass(frozen=True)
+class DecayProducts:
+    """Inverse-P size of decay and products before learning-rate scaling.
+
+    response is for decay alone. The full products use the combined
+    direction Ph + decay, including any cancellation between the two.
+    """
+
+    q: float
+    full_energy: float
+    response: dict[str, float]
+    full_response: dict[str, float]
+
+    def __post_init__(self) -> None:
+        if not all(math.isfinite(x) and x >= 0 for x in (self.q, self.full_energy)):
+            raise ValueError("expected finite nonnegative decay size and full energy")
+        if self.response.keys() != self.full_response.keys() or not all(
+            math.isfinite(x) for dots in (self.response, self.full_response) for x in dots.values()
+        ):
+            raise ValueError("expected matching finite decay and full responses")
+
+
 @dataclass(frozen=True, eq=False)
 class OptimizerUpdate:
     """The update one optimizer step applied, as a rule that can be evaluated.
@@ -516,9 +538,24 @@ class OptimizerUpdate:
         momentum. Sum in moment space before multiplying by P to retain
         cancellation, even at zero learning rate. No full vector is needed.
         """
+        energy, dots, _ = self.measure_history_products(
+            grad_update, grads_eval, params, geometry, include_weight_decay=False
+        )
+        return energy, dots
+
+    def measure_history_products(
+        self,
+        grad_update: torch.Tensor,
+        grads_eval: Mapping[str, torch.Tensor],
+        params: Sequence[torch.Tensor],
+        geometry: StepGeometry,
+        *,
+        include_weight_decay: bool,
+    ) -> tuple[float, dict[str, float], DecayProducts | None]:
+        """Compute the data products and, optionally, decoupled decay in one pass."""
         from vatis.core.history import Schedule
 
-        schedule = Schedule.from_update(self)
+        schedule = Schedule.from_update(self, include_weight_decay=include_weight_decay)
         self._validate_inputs(grad_update, params)
         if any(g.shape != grad_update.shape for g in grads_eval.values()):
             raise ValueError("history probe gradient shape does not match the update")
@@ -527,11 +564,20 @@ class OptimizerUpdate:
         device = grad_update.device
         energy = torch.zeros((), dtype=torch.float64, device=device)
         dots = {name: torch.zeros_like(energy) for name in grads_eval}
+        if include_weight_decay:
+            if not float(geometry.preconditioner.diag.amin()) > 0:
+                raise ValueError("decay requires a strictly positive step diagonal")
+            q_sq = torch.zeros_like(energy)
+            full_energy = torch.zeros_like(energy)
+            decay_dots = {name: torch.zeros_like(energy) for name in grads_eval}
+            full_dots = {name: torch.zeros_like(energy) for name in grads_eval}
         beta = schedule.momentum
         adam = self.family == ADAM_FAMILY
         offset = 0
         for index, param in enumerate(params):
             first = None if self.first_moment is None else self.first_moment[index]
+            if include_weight_decay:
+                theta = param.detach().reshape(-1)
             for lo in range(0, param.numel(), _CHUNK):
                 hi = min(lo + _CHUNK, param.numel())
                 region = slice(offset + lo, offset + hi)
@@ -542,12 +588,36 @@ class OptimizerUpdate:
                     h += beta * first.reshape(-1)[lo:hi].to(h)
                 if adam:
                     h.div_(1 - beta ** (self.step + 1))
-                ph = h * geometry.preconditioner.diag[region].to(h)
+                diag = geometry.preconditioner.diag[region].to(h)
+                ph = h * diag
                 energy += (h * ph).sum()
+                if include_weight_decay:
+                    # Decay enters once, after clipping and bias correction.
+                    # Form the vector first. Subtracting nearly equal scalar
+                    # energies or responses loses the residual at cancellation.
+                    decay = theta[lo:hi].to(h) * self.hypers[index].weight_decay
+                    full = ph + decay
+                    q_sq += decay.square().div_(diag).sum()
+                    full_energy += full.square().div_(diag).sum()
                 for name, g in grads_eval.items():
-                    dots[name] += (g[region].to(h) * ph).sum()
+                    probe = g[region].to(h)
+                    dots[name] += (probe * ph).sum()
+                    if include_weight_decay:
+                        decay_dots[name] += (probe * decay).sum()
+                        full_dots[name] += (probe * full).sum()
             offset += param.numel()
-        return float(energy), {name: float(dot) for name, dot in dots.items()}
+
+        responses = {name: float(dot) for name, dot in dots.items()}
+        products = None
+        if include_weight_decay:
+            q = math.sqrt(float(q_sq))
+            products = DecayProducts(
+                q,
+                float(full_energy) if q else float(energy),
+                {name: float(dot) for name, dot in decay_dots.items()},
+                {name: float(dot) for name, dot in full_dots.items()},
+            )
+        return float(energy), responses, products
 
     def predicted_delta(
         self,

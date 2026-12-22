@@ -118,7 +118,7 @@ from vatis.distributed.ddp import (
     is_main_rank,
 )
 from vatis.distributed.sharding import shard_batch
-from vatis.history import HISTORY_OBSERVABLES, HistoryKernel
+from vatis.history import DECAY_OBSERVABLES, HISTORY_OBSERVABLES, HistoryKernel
 from vatis.models.hf import LossFn, ModelBundle, ValidMaskFn, load_hf_model
 from vatis.sinks.base import ResultRow, ResultSink
 from vatis.sinks.parquet import ParquetSink
@@ -468,6 +468,10 @@ class Analyzer:
             raise ValueError("history requires step_alignment=True")
         if history is None and set(observables or ()).intersection(HISTORY_OBSERVABLES):
             raise ValueError("history observables require a HistoryKernel")
+        if (history is None or not history.include_weight_decay) and set(
+            observables or ()
+        ).intersection(DECAY_OBSERVABLES):
+            raise ValueError("request HistoryKernel(..., include_weight_decay=True) for decay rows")
         self.history = history
         self._fresh = normalize_eval_batches(history.fresh_batches) if history else {}
         if (
@@ -496,6 +500,7 @@ class Analyzer:
             + response_observables
             + ALIGNMENT_OBSERVABLES
             + HISTORY_OBSERVABLES
+            + DECAY_OBSERVABLES
         )
         if observables is None:
             observables = (
@@ -508,6 +513,7 @@ class Analyzer:
                 + (response_observables if self.update_response is not None else ())
                 + (ALIGNMENT_OBSERVABLES if step_alignment else ())
                 + (HISTORY_OBSERVABLES if history else ())
+                + (DECAY_OBSERVABLES if history and history.include_weight_decay else ())
             )
         unknown = set(observables) - set(valid_observables)
         if unknown:
@@ -738,7 +744,9 @@ class Analyzer:
                     raise ValueError(
                         "history model and update must come from the same native checkpoint"
                     )
-                schedule = Schedule.from_update(update)
+                schedule = Schedule.from_update(
+                    update, include_weight_decay=config.include_weight_decay
+                )
                 previous = coverage(config.method, config.previous, config.tail, schedule.last_lag)
                 if previous and config.source is None:
                     raise ValueError("recorded history requires the target source")
@@ -1516,8 +1524,12 @@ class Analyzer:
         metric = step.geometry.preconditioner
         update = step.update
         schedule = Schedule.from_update(update)
-        energy, dots = update.history_products(
-            grads[step.name], grads, bundle.params, step.geometry
+        energy, dots, decay = update.measure_history_products(
+            grads[step.name],
+            grads,
+            bundle.params,
+            step.geometry,
+            include_weight_decay=config.include_weight_decay,
         )
         probes = {
             name: Probe(
@@ -1656,6 +1668,7 @@ class Analyzer:
                 "native_target_ignore_id": source.loss_ignore_index if source else None,
                 "run_id": source.metadata.get("run_id") if source else None,
             },
+            decay=decay,
         )
 
     def _history_rows(self, result: CheckpointResult, step: _Step) -> list[ResultRow]:
@@ -1669,10 +1682,17 @@ class Analyzer:
         for name, probe in history.probes.items():
             values = dict(estimate.values) if name == step.name else {}
             values.update(history_response=probe.response, history_pos_cross=estimate.cross[name])
+            if history.decay is not None:
+                values.update(
+                    decay_response=history.decay.response[name],
+                    decay_pos_cross=estimate.decay_cross[name],
+                    history_response_wd=history.decay.full_response[name],
+                    history_pos_cross_wd=estimate.cross_wd[name],
+                )
             for observable, value in values.items():
                 if observable not in self.observables:
                     continue
-                key = f"{observable}/{name}" if observable == "history_pos_cross" else observable
+                key = observable if observable in estimate.values else f"{observable}/{name}"
                 rows.append(
                     ResultRow(
                         checkpoint_id=result.checkpoint_id,

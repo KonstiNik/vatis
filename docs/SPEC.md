@@ -948,6 +948,78 @@ JSON table once per target if any history row is emitted. Use
 `enable_history_columns()` before manually streaming mixed rows to one
 Parquet sink. History is off by default.
 
+##### Decoupled weight decay in the history kernel
+
+Set `include_weight_decay=True` on any of the four `HistoryKernel` methods.
+For example, with a single complete pre-step checkpoint use
+`HistoryKernel("current", tail="repeat", include_weight_decay=True)`.
+The existing data positions, coherence and signed step responses remain
+available. Decay uses the target's pre-step weights θ and per-group rates Λ,
+including zero rates for masked parameters. The existing alignment and
+history restrictions apply. Nonzero decay requires decoupled AdamW and
+nonnegative rates. Adam and SGD with zero decay are valid controls.
+
+Write d = Λθ, q = ‖d‖_{P⁻¹}, F = P h + d and T_B = √(L_B N_B).
+Here T in the formulas denotes √(L N). The pair labels below still use
+T for the target batch. The step is −ηF. All eight rows are measured
+before multiplication by −η, even at η = 0.
+
+| Observable | Pair | Value |
+|---|---|---|
+| `decay_size` | T,T | q |
+| `decay_size_ratio` | T,T | q / T |
+| `history_energy_wd` | T,T | Fᵀ P⁻¹ F |
+| `history_pos_self_wd` | T,T | Fᵀ P⁻¹ F / (T + q)² |
+| `decay_response` | T,B | g_Bᵀ d |
+| `decay_pos_cross` | T,B | g_Bᵀ d / (T_B q) |
+| `history_response_wd` | T,B | g_Bᵀ F |
+| `history_pos_cross_wd` | T,B | g_Bᵀ F / (T_B (T + q)) |
+
+Positive `decay_response` means shrinkage helps at positive η.
+Multiplying it by −η recovers `loss_change_first_order_wd` up to rounding.
+If g_B is orthogonal to d, decay has zero direct first-order effect even
+though the larger denominator can reduce the absolute cross-position.
+The signed responses describe the current step at the observed weights
+and moments. They do not measure the effect of removing decay from training.
+
+**Normalization convention.** Append a single scalar output after forming
+the clipped, bias-corrected data moment. Keep the optimizer state fixed.
+For q > 0, an equivalent local Jacobian row is j = α dᵀ P⁻¹ / q with
+signal q / α. Its contribution to the direction is P jᵀ (q / α) = d.
+The squared size (L + q² / α²)(N + α²) is minimized at α² = q √(N / L),
+giving total size T + q. Both L and N increase by a factor 1 + q / T.
+This convention leaves all data-only inputs intact. With exact complete
+history and traces, |cross| ≤ √self ≤ 1 for the augmented positions.
+The same caveats on approximation and trace noise apply as above.
+
+For positive T and T_B, q = 0 omits the row and reproduces both data
+positions exactly. The decay-only position is then undefined. Zero L or N
+makes q/T and the augmented positions undefined because the balancing
+formula requires both factors positive. A zero probe factor makes its two
+cross-positions undefined. These cases use NaN and `undefined_reason`.
+Exact cancellation F = 0 gives zero augmented positions for positive sizes.
+At positive η and nonzero F, `kappa_P` equals
+`−history_pos_cross_wd / √history_pos_self_wd` up to replay precision.
+The analyzer forms F before taking products in fp64 chunks, reusing the
+existing target gradients and traces without additional backwards.
+The input weights, moments and gradients still limit precision. Near
+cancellation, small changes from rounding these inputs can dominate
+the residual direction. Check the recorded dtypes and use higher
+precision inputs when interpreting small residuals.
+
+**Offline reuse.** The option adds rows within the existing Parquet schema.
+`history_metadata` records `"decay_normalization": "T+q"`. Its `decay_row`
+field is `applied`, `omitted` for q = 0 or `undefined` for positive q
+with zero history size. Each enabled
+`HistoryMeasurements` table has a `decay` field with `q`, `full_energy`
+and per-probe maps `response` (decay only) and `full_response`.
+Every `reduce(...)` recomputes T from that method's L and N. Read the
+step rows from `values` and the two probe positions from `cross_wd`
+and `decay_cross`. Files with and without the option can be read together.
+The original tables omit the JSON field, load with `decay=None` and yield
+empty dictionaries for both added positions. Distinguish files from
+repeated analyses when combining their shared data rows.
+
 #### Reading the P rows
 
 - **`|chi_pos_P| ≤ 1` for any non-negative `P`**: `delta_loss_P` is an inner

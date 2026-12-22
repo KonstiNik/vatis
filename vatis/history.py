@@ -15,12 +15,14 @@ from vatis.core.history import (
     Schedule,
     coverage,
 )
+from vatis.core.update_response import DecayProducts
 
 if TYPE_CHECKING:
     from vatis.models.hf import ModelBundle
     from vatis.models.local_bundle import LocalBundleCheckpoint, LocalBundleSource
 
 __all__ = [
+    "DecayProducts",
     "HistoryKernel",
     "HistoryMeasurements",
     "HistoryResult",
@@ -28,6 +30,17 @@ __all__ = [
     "Probe",
     "Schedule",
 ]
+
+DECAY_OBSERVABLES = (
+    "decay_size",
+    "decay_size_ratio",
+    "history_energy_wd",
+    "history_pos_self_wd",
+    "decay_response",
+    "decay_pos_cross",
+    "history_response_wd",
+    "history_pos_cross_wd",
+)
 
 HISTORY_OBSERVABLES = (
     "history_energy",
@@ -52,6 +65,9 @@ class HistoryKernel:
     history repeats lag zero only over the omitted mass. Partial
     history can also use tail='frozen'. Fresh batches follow eval_batches'
     format but play no role in the target step or cross pairs.
+
+    include_weight_decay adds a single decoupled decay row to the virtual
+    batch after the momentum update. Data-only measurements stay available.
     """
 
     method: str
@@ -61,6 +77,7 @@ class HistoryKernel:
     fresh_batches: dict[str, Any] = field(default_factory=dict)
     coherence: bool = False
     verify_clip_rtol: float | None = None
+    include_weight_decay: bool = False
 
     def __post_init__(self) -> None:
         coverage(self.method, self.previous, self.tail, 0)
