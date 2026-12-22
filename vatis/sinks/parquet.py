@@ -75,6 +75,15 @@ _STEP_SCHEMA = pa.schema(
     ]
 )
 
+_HISTORY_SCHEMA = pa.schema(
+    [
+        *_STEP_SCHEMA,
+        ("history_method", pa.string()),
+        ("history_metadata", pa.string()),
+        ("history_inputs", pa.string()),
+    ]
+)
+
 #: Column names of a result file written by this version, in file order.
 RESULT_COLUMNS: tuple[str, ...] = tuple(_SCHEMA.names)
 
@@ -118,7 +127,14 @@ class ParquetSink(ResultSink):
         """Reserve optional columns before the first streaming flush."""
         if self._writer is not None and self._schema == _SCHEMA:
             raise ValueError("enable_step_columns() before flushing any legacy rows")
-        self._schema = _STEP_SCHEMA
+        if self._schema == _SCHEMA:
+            self._schema = _STEP_SCHEMA
+
+    def enable_history_columns(self) -> None:
+        """Reserve the history schema before the first streaming flush."""
+        if self._writer is not None and self._schema != _HISTORY_SCHEMA:
+            raise ValueError("enable_history_columns() before flushing any other rows")
+        self._schema = _HISTORY_SCHEMA
 
     def write_rows(self, rows: list[ResultRow]) -> None:
         if not rows:
@@ -130,6 +146,8 @@ class ParquetSink(ResultSink):
             for r in rows
         ):
             self.enable_step_columns()
+        if any(r.history_method is not None for r in rows):
+            self.enable_history_columns()
         self._buffer.extend(rows)
         if self.flush_every is not None and len(self._buffer) >= self.flush_every:
             self._flush_buffer()

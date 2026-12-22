@@ -7,6 +7,10 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Optional `history=HistoryKernel(...)` with step alignment measures the
+  data update's virtual batch using the target step P. Includes full, current,
+  frozen and partial history, optional gradient coherence, a lightweight lag
+  reader and reusable scalar inputs in memory and Parquet.
 - `Analyzer` and `analyze()` accept `step_alignment=True` with `update_response`
   to measure the replayed step's preconditioner, lengths and signed alignments,
   including data-only variants. Stored and step diagonals share Hutchinson probes.

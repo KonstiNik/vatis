@@ -97,6 +97,7 @@ from vatis.core.chi_net import build_estimator
 from vatis.core.observables import chi_pos
 from vatis.core.preconditioner import Preconditioner
 from vatis.distributed.sharding import shard_batch
+from vatis.history import HistoryKernel
 from vatis.models.hf import ModelBundle
 
 pytestmark = pytest.mark.integration
@@ -998,6 +999,15 @@ def test_ddp_alignment_uses_global_clipped_gradient(
         eval_batches=batches,
         update_response=lambda _: update,
         step_alignment=True,
+        history=HistoryKernel(
+            "frozen",
+            fresh_batches={
+                "fresh": make_tiny_lm_batch(
+                    batch_size=size, seed=2, pad_fraction=0.25, device="cpu"
+                )
+            },
+            coherence=True,
+        ),
         preconditioner=adamw_preconditioner(sum(p.numel() for p in bundle.params)),
         cross_pairs=[("val", "other")],
         n_hutchinson=2,
@@ -1009,6 +1019,8 @@ def test_ddp_alignment_uses_global_clipped_gradient(
         if r.preconditioner == "adamw_step"
     }
     assert ("val", "other", "kappa_P") in expected
+    assert ("val", "other", "history_pos_cross") in expected
+    assert ("val", "val", "history_coherence") in expected
     for rows in ranks:
         assert 0 < next(r["value"] for r in rows if r["observable"] == "update_clip_factor") < 1
         actual = {

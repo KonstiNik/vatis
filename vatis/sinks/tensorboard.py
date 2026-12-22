@@ -43,6 +43,8 @@ class TensorBoardSink(ResultSink):
             )
             if r.update_batch is not None:
                 tag += f"/{r.preconditioner}"
+            if r.history_method is not None:
+                tag += f"/{r.history_method}"
             step = _coerce_step(r.checkpoint_id, fallback=self._row_idx)
             self._writer.add_scalar(tag, r.value, global_step=step)
             self._row_idx += 1

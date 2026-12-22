@@ -750,6 +750,7 @@ class LocalBundleCheckpoint:
     """
 
     __slots__ = (
+        "_checkpoint_token",
         "_batch_a",
         "_batch_a_tokens",
         "_meta",
@@ -763,6 +764,7 @@ class LocalBundleCheckpoint:
 
     def __init__(self, source: LocalBundleSource, path: Path, step: int) -> None:
         self._source = source
+        self._checkpoint_token = object()
         self.path = path
         self.name = path.name
         self.step = step
@@ -963,6 +965,7 @@ class LocalBundleCheckpoint:
             loss_fn=source.loss_fn,
             valid_mask_fn=source.valid_mask_fn,
             identifier=self.identifier,
+            _checkpoint_token=self._checkpoint_token,
         )
 
 
@@ -1144,6 +1147,53 @@ class LocalBundleSource:
             f"no checkpoint matching {key!r} (identifiers: "
             f"{_abbrev([c.identifier for c in self.checkpoints])})"
         )
+
+    def validate_history_step(
+        self,
+        checkpoint: LocalBundleCheckpoint,
+        *,
+        momentum: float,
+        clipping: bool,
+        model: ModelBundle | None = None,
+    ) -> float | None:
+        """Check optional trajectory declarations without opening optimizer state."""
+        meta = checkpoint.meta.raw
+        if checkpoint._source is not self or (
+            model is not None and checkpoint._checkpoint_token is not model._checkpoint_token
+        ):
+            raise BundleSchemaError("history source must own the target model and update")
+        if meta.get("buffer_origin", 0) != 0:
+            raise BundleSchemaError(f"{checkpoint.identifier}: history requires buffer_origin=0")
+        if meta.get("first_moment_coefficient", momentum) != momentum:
+            raise BundleSchemaError(f"{checkpoint.identifier}: history requires constant momentum")
+        if meta.get("loss_ignore_index", self.loss_ignore_index) != self.loss_ignore_index:
+            raise BundleSchemaError(f"{checkpoint.identifier}: history loss_ignore_index changed")
+        run_id = self.metadata.get("run_id")
+        if run_id is not None and meta.get("run_id", run_id) != run_id:
+            raise BundleSchemaError(f"{checkpoint.identifier}: inconsistent history run_id")
+
+        clip = meta.get("clip_factor")
+        if clip is None:
+            return None
+        if type(clip) not in (int, float) or not 0 < clip <= 1 or (not clipping and clip != 1):
+            raise BundleSchemaError(f"{checkpoint.identifier}: invalid clip_factor")
+        return float(clip)
+
+    def history_lag(self, step: int) -> LocalBundleCheckpoint:
+        """A fresh lazy handle to a lag, including steps outside the selection.
+
+        Uses this run's layout, factory, loss and mask. Earlier optimizer
+        files are unnecessary. The caller owns the handle and its lifetime.
+        """
+        path = self._step_dirs.get(step)
+        if path is None:
+            raise BundleSchemaError(f"missing history at step {step}")
+        for name in (CHECKPOINT_WEIGHTS_FILE, CHECKPOINT_BATCH_A_FILE, CHECKPOINT_META_FILE):
+            if not (path / name).is_file():
+                raise BundleSchemaError(f"missing history file {path / name}")
+        checkpoint = LocalBundleCheckpoint(self, path, step)
+        _ = checkpoint.meta  # verify step against the directory
+        return checkpoint
 
     def batch_a_spec(self) -> EvalBatchSpec:
         """The update batch A_t as a per-checkpoint :class:`EvalBatchSpec`.
@@ -1518,6 +1568,7 @@ class LocalBundleSource:
             return dataclasses.replace(
                 update,
                 update_batch=checkpoint.batch_a,
+                _checkpoint_token=checkpoint._checkpoint_token,
                 next_weights=self._next_weights(checkpoint) if realized else None,
             )
 

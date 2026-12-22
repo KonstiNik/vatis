@@ -89,6 +89,11 @@ class ResultRow:
     step_metadata: str | None = None
     undefined_reason: str | None = None
 
+    # Extra columns for history runs. The reusable scalar table is written once.
+    history_method: str | None = None
+    history_metadata: str | None = None
+    history_inputs: str | None = None
+
     def to_dict(self) -> dict[str, Any]:
         fields = asdict(self)
         if (
@@ -97,6 +102,9 @@ class ResultRow:
             and self.undefined_reason is None
         ):
             for name in ("update_batch", "step_metadata", "undefined_reason"):
+                del fields[name]
+        if self.history_method is None:
+            for name in ("history_method", "history_metadata", "history_inputs"):
                 del fields[name]
         return fields
 

@@ -49,6 +49,8 @@ class WandbSink(ResultSink):
             )
             if r.update_batch is not None:
                 metric += f"/{r.preconditioner}"
+            if r.history_method is not None:
+                metric += f"/{r.history_method}"
             self._wandb.log(
                 {metric: r.value, "checkpoint": r.checkpoint_id},
                 commit=False,

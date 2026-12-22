@@ -74,7 +74,7 @@ import time
 import warnings
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -84,6 +84,7 @@ from vatis.core.chi_net import (
     select_chi_net_method,
 )
 from vatis.core.chi_net.base import ChiNetResult
+from vatis.core.history import HistoryMeasurements, Measurement, Probe, Schedule, coverage
 from vatis.core.normalization import (
     DEFAULT_IGNORE_INDEX,
     normalization_factor,
@@ -117,9 +118,13 @@ from vatis.distributed.ddp import (
     is_main_rank,
 )
 from vatis.distributed.sharding import shard_batch
+from vatis.history import HISTORY_OBSERVABLES, HistoryKernel
 from vatis.models.hf import LossFn, ModelBundle, ValidMaskFn, load_hf_model
 from vatis.sinks.base import ResultRow, ResultSink
 from vatis.sinks.parquet import ParquetSink
+
+if TYPE_CHECKING:
+    from vatis.models.local_bundle import LocalBundleCheckpoint
 
 # A "model spec" the analyzer accepts: either an HF (name, revision) string,
 # or a fully-built ModelBundle for the user-driven path.
@@ -255,6 +260,8 @@ class _Step:
     update: OptimizerUpdate
     name: str
     geometry: StepGeometry | None = None
+    recorded_clip: float | None = None
+    lags: list[tuple[LocalBundleCheckpoint, float | None]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -301,12 +308,29 @@ class _Trace:
 
 
 @dataclass
+class _MeasuredBatch:
+    n_valid: int
+    loss_size: float
+    trace: float
+    variance: float | None
+    weighted: list[tuple[Preconditioner, _Trace]]
+    grad: torch.Tensor
+    grad_sq: float
+    seed: int
+    method: str
+    distribution: str | None
+    seconds: float
+    no_gradient: tuple[int, ...]
+
+
+@dataclass
 class CheckpointResult:
     """In-memory record of all observables computed at one checkpoint."""
 
     checkpoint_id: str
     revision: str
     rows: list[ResultRow] = field(default_factory=list)
+    history: HistoryMeasurements | None = None
 
 
 def _resolve_model(
@@ -362,6 +386,9 @@ class Analyzer:
         step_alignment: with an update rule, measure the step's own P alongside
             any configured preconditioner and report full and data-only step
             lengths, gradient cosines and signed kappa_P. Hutchinson only.
+        history: optional :class:`vatis.history.HistoryKernel`. Requires
+            step alignment. The result also carries a scalar table for
+            recomputing history normalizations without more model passes.
         chi_net_method: ``"hutchinson"``, ``"per_sequence_cv"``, ``"opacus"``,
             or ``None`` for the default, ``"hutchinson"``.
         n_hutchinson: number of probe vectors per micro-batch. With at least
@@ -411,6 +438,7 @@ class Analyzer:
         preconditioner: PreconditionerLike | None = None,
         update_response: UpdateResponseFactory | None = None,
         step_alignment: bool = False,
+        history: HistoryKernel | None = None,
         chi_net_method: str | None = None,
         n_hutchinson: int = 32,
         hutchinson_distribution: str = "rademacher",
@@ -436,6 +464,18 @@ class Analyzer:
             )
         self.update_response = update_response
         self.step_alignment = step_alignment
+        if history is not None and not step_alignment:
+            raise ValueError("history requires step_alignment=True")
+        if history is None and set(observables or ()).intersection(HISTORY_OBSERVABLES):
+            raise ValueError("history observables require a HistoryKernel")
+        self.history = history
+        self._fresh = normalize_eval_batches(history.fresh_batches) if history else {}
+        if (
+            history
+            and not history.coherence
+            and set(observables or ()).intersection(("history_grad_sq_P", "history_coherence"))
+        ):
+            raise ValueError("request coherence=True to measure gradient sizes")
         if step_alignment and update_response is None:
             raise ValueError("step_alignment requires update_response from a pre-step checkpoint")
         if step_alignment and chi_net_method not in (None, "hutchinson"):
@@ -455,6 +495,7 @@ class Analyzer:
             + P_CAPPED_OBSERVABLES
             + response_observables
             + ALIGNMENT_OBSERVABLES
+            + HISTORY_OBSERVABLES
         )
         if observables is None:
             observables = (
@@ -466,6 +507,7 @@ class Analyzer:
                 )
                 + (response_observables if self.update_response is not None else ())
                 + (ALIGNMENT_OBSERVABLES if step_alignment else ())
+                + (HISTORY_OBSERVABLES if history else ())
             )
         unknown = set(observables) - set(valid_observables)
         if unknown:
@@ -506,6 +548,8 @@ class Analyzer:
             for target in self.sinks:
                 if isinstance(target, ParquetSink):
                     target.enable_step_columns()
+                    if history:
+                        target.enable_history_columns()
 
         # Per-batch self-pair scratch caches. ``_compute_cross_pair`` reads
         # ``chi_loss`` / ``chi_net`` for each named batch from these dicts;
@@ -685,6 +729,36 @@ class Analyzer:
                     f"checkpoint {ckpt_id!r}: step_alignment needs a complete update rule"
                 )
             step = _Step(update, update_name)
+            if self.history:
+                config = self.history
+                if (
+                    update._checkpoint_token is not None
+                    and update._checkpoint_token is not bundle._checkpoint_token
+                ):
+                    raise ValueError(
+                        "history model and update must come from the same native checkpoint"
+                    )
+                schedule = Schedule.from_update(update)
+                previous = coverage(config.method, config.previous, config.tail, schedule.last_lag)
+                if previous and config.source is None:
+                    raise ValueError("recorded history requires the target source")
+                if config.source is not None:
+                    target = config.source.checkpoint_for(ckpt_id)
+                    if target.step != schedule.step or not _same_batch(
+                        target.batch_a, update.update_batch
+                    ):
+                        raise ValueError("history source must own the target model and update")
+                    step.recorded_clip, step.lags = config.preflight(
+                        schedule, target, bundle, clipping=update.clip_grad_norm is not None
+                    )
+                    if self.ignore_index != DEFAULT_IGNORE_INDEX:
+                        raise ValueError("native history needs ignore_index=-100")
+                if (
+                    (config.method == "frozen" or config.tail == "frozen")
+                    and previous < schedule.last_lag
+                    and not self._fresh
+                ):
+                    raise ValueError("a frozen tail requires fresh_batches")
         precond = self._resolve_preconditioner(bundle, ckpt_id)
         if step is not None:
             descriptor = step.update.step_descriptor()
@@ -800,6 +874,17 @@ class Analyzer:
                 separators=(",", ":"),
             )
         precond = None  # Done with the stored diagonal before loading any successor.
+        if self.history and step is not None:
+            result.history = self._measure_history(
+                self.history,
+                step,
+                bundle,
+                ckpt_id,
+                per_batch_grad_cache,
+                per_batch_n_valid,
+                metadata,
+            )
+            result.rows.extend(self._history_rows(result, step))
         if update is not None and raw_batches is not None and update_name is not None:
             result.rows.extend(
                 self._compute_update_response(
@@ -906,6 +991,73 @@ class Analyzer:
         Returns the rows AND the flat parameter-space gradient of the total
         loss (used as a cache for cross pairs).
         """
+        batch = self._measure_batch(
+            bundle,
+            ckpt_id,
+            batch_name,
+            spec,
+            precond,
+            raw_batch=raw_batch,
+            track_no_gradient=track_no_gradient,
+            step=step,
+        )
+        self._last_n_valid = batch.n_valid
+        self._last_no_gradient = batch.no_gradient
+        n_valid_a = batch.n_valid
+        chi_loss_global, chi_net_global = batch.loss_size, batch.trace
+        delta_loss_global, flat_grad_local = batch.grad_sq, batch.grad
+        weighted = batch.weighted
+        norm = normalization_factor(n_valid_a, n_valid_a)
+        chi_loss_norm = chi_loss_global * norm
+        chi_net_norm = chi_net_global / norm
+        chi_pos_value = float(chi_pos(delta_loss_global, chi_loss_global, chi_net_global))
+        for p, trace in weighted:
+            self._weighted_traces[batch_name, p.descriptor] = trace
+        self._grad_sq[batch_name] = delta_loss_global
+
+        rows = self._emit_rows(
+            ckpt_id=ckpt_id,
+            revision=revision,
+            batch_a=batch_name,
+            batch_b=batch_name,
+            n_valid_a=n_valid_a,
+            n_valid_b=n_valid_a,
+            chi_loss=chi_loss_global,
+            chi_loss_normalized=chi_loss_norm,
+            chi_net=chi_net_global,
+            chi_net_normalized=chi_net_norm,
+            delta_loss=delta_loss_global,
+            chi_pos_value=chi_pos_value,
+            n_hutchinson=self.n_hutchinson,
+            hutchinson_seed=batch.seed,
+            wallclock_s=batch.seconds,
+            weighted=weighted,
+            g_a=flat_grad_local,
+            g_b=flat_grad_local,
+            chi_net_method=batch.method,
+            # What the estimator that ran says it drew its probes from -- not the
+            # argument this analyzer was constructed with.
+            hutchinson_distribution=batch.distribution,
+            chi_net_stderr=_sqrt_optional(batch.variance),
+        )
+
+        return rows, flat_grad_local
+
+    def _measure_batch(
+        self,
+        bundle: ModelBundle,
+        ckpt_id: str,
+        batch_name: str,
+        spec: EvalBatchSpec,
+        precond: Preconditioner | None,
+        *,
+        raw_batch: Any = None,
+        track_no_gradient: bool = False,
+        step: _Step | None = None,
+        lag: bool = False,
+        need_grad: bool = True,
+    ) -> _MeasuredBatch:
+        """Shared masked reductions, without row emission or per-probe caches."""
         t0 = time.perf_counter()
         device = next(bundle.model.parameters()).device
 
@@ -965,7 +1117,11 @@ class Analyzer:
         # to assemble grad of (1/N_local) Σ ℓ_local — i.e. the rank's
         # *local* mean loss. The all-reduce step weights it by n_valid_local
         # to recover the *global* mean loss gradient.
-        flat_grad_local = _zero_param_vector(bundle.params, device, precision)
+        flat_grad_local = (
+            _zero_param_vector(bundle.params, device, precision)
+            if need_grad
+            else torch.empty(0, dtype=precision, device=device)
+        )
         # Slot 0 counts the backwards that ran, slot i + 1 the backwards that
         # handed parameter i a gradient. Kept (and all-reduced) only on request.
         received = (
@@ -974,7 +1130,7 @@ class Analyzer:
             else None
         )
         n_total_for_loss = n_valid_local
-        if n_total_for_loss == 0:
+        if n_total_for_loss == 0 or not need_grad:
             # No valid tokens on this rank. Still emit zeros and let the
             # all-reduce handle the global counts.
             delta_loss_local = torch.zeros((), dtype=torch.float64, device=device)
@@ -1029,7 +1185,8 @@ class Analyzer:
             else:
                 rank_weight = 0.0
             flat_grad_local.mul_(rank_weight)
-            dist.all_reduce(flat_grad_local, op=dist.ReduceOp.SUM)
+            if need_grad:
+                dist.all_reduce(flat_grad_local, op=dist.ReduceOp.SUM)
             if received is not None:
                 dist.all_reduce(received, op=dist.ReduceOp.SUM)
             delta_loss_global = float(_sum_sq_fp64(flat_grad_local))
@@ -1042,7 +1199,7 @@ class Analyzer:
         if step is not None:
             if n_valid_global == 0:
                 raise ValueError(f"step_alignment: batch {batch_name!r} has no valid tokens")
-            if batch_name == step.name:
+            if not lag and batch_name == step.name:
                 # A missing gradient and an explicit zero both look zero in the
                 # flat vector. Adam may skip the former entirely (including v).
                 assert received is not None
@@ -1052,7 +1209,15 @@ class Analyzer:
                         f"parameter {_parameter_names(bundle)[index]!r} receives no gradient on "
                         "the update batch. Its Adam step preconditioner is ambiguous."
                     )
+                if self.history and bool((received[1:] == 0).any()):
+                    raise ValueError("history requires gradients for all update parameters")
                 step.geometry = step.update.prepare_step(flat_grad_local, bundle.params)
+                if self.history and step.recorded_clip is not None:
+                    self.history.check_clip(
+                        Schedule.from_update(step.update).step,
+                        step.recorded_clip,
+                        step.geometry.clip,
+                    )
             assert step.geometry is not None
             metric = step.geometry.preconditioner
             # For SGD the step P is identity. Reuse the raw dot and trace.
@@ -1168,44 +1333,9 @@ class Analyzer:
         n_valid_a = max(1, n_valid_global)  # avoid div-by-zero downstream
         # Apply the global N-normalization to the chi_loss raw sum.
         chi_loss_global = chi_loss_raw_global / (float(n_valid_a) ** 2)
-        norm = normalization_factor(n_valid_a, n_valid_a)
-        chi_loss_norm = chi_loss_global * norm
-        chi_net_norm = chi_net_global / norm
-        chi_pos_value = float(chi_pos(delta_loss_global, chi_loss_global, chi_net_global))
-        for p, trace in weighted:
-            self._weighted_traces[batch_name, p.descriptor] = trace
-        self._grad_sq[batch_name] = delta_loss_global
-
-        rows = self._emit_rows(
-            ckpt_id=ckpt_id,
-            revision=revision,
-            batch_a=batch_name,
-            batch_b=batch_name,
-            n_valid_a=n_valid_a,
-            n_valid_b=n_valid_a,
-            chi_loss=chi_loss_global,
-            chi_loss_normalized=chi_loss_norm,
-            chi_net=chi_net_global,
-            chi_net_normalized=chi_net_norm,
-            delta_loss=delta_loss_global,
-            chi_pos_value=chi_pos_value,
-            n_hutchinson=self.n_hutchinson,
-            hutchinson_seed=probe_seed,
-            wallclock_s=wallclock_s,
-            weighted=weighted,
-            g_a=flat_grad_local,
-            g_b=flat_grad_local,
-            chi_net_method=estimator.name,
-            # What the estimator that ran says it drew its probes from -- not the
-            # argument this analyzer was constructed with.
-            hutchinson_distribution=_optional_str(chi_net_result.extras.get("distribution")),
-            chi_net_stderr=_sqrt_optional(chi_net_var_global),
-        )
-
         # Cache the (already-reduced) full gradient for cross-pair use.
         # On non-distributed runs flat_grad_local is the full grad (unscaled).
         # On distributed runs we already wrote the reweighted+reduced version.
-        self._last_n_valid = n_valid_a
         if received is not None and float(received[0]) == 0.0:
             # Asked which parameters the update batch gave a gradient to, and no
             # backward pass ran at all (on any rank: the record is all-reduced).
@@ -1217,12 +1347,25 @@ class Analyzer:
                 "need the batch the step was computed on, with the labels the run "
                 "trained on."
             )
-        self._last_no_gradient = (
+        no_gradient = (
             ()
             if received is None
             else tuple(i for i, count in enumerate(received[1:].tolist()) if count == 0.0)
         )
-        return rows, flat_grad_local.detach()
+        return _MeasuredBatch(
+            n_valid_a,
+            chi_loss_global,
+            chi_net_global,
+            chi_net_var_global,
+            weighted,
+            flat_grad_local.detach(),
+            delta_loss_global,
+            probe_seed,
+            estimator.name,
+            _optional_str(chi_net_result.extras.get("distribution")),
+            wallclock_s,
+            no_gradient,
+        )
 
     # ------------------------------------------------------------- cross pair
 
@@ -1357,6 +1500,206 @@ class Analyzer:
         )
 
     # -------------------------------------------------------- update response
+
+    def _measure_history(
+        self,
+        config: HistoryKernel,
+        step: _Step,
+        bundle: ModelBundle,
+        ckpt_id: str,
+        grads: dict[str, torch.Tensor],
+        counts: dict[str, int],
+        step_metadata: str,
+    ) -> HistoryMeasurements:
+        """Reuse every target self pair. Retain only scalars from earlier models."""
+        assert step.geometry is not None
+        metric = step.geometry.preconditioner
+        update = step.update
+        schedule = Schedule.from_update(update)
+        energy, dots = update.history_products(
+            grads[step.name], grads, bundle.params, step.geometry
+        )
+        probes = {
+            name: Probe(
+                counts[name],
+                self._chi_loss_cache[name],
+                self._weighted_traces[name, metric.descriptor].value,
+                response,
+                self._weighted_traces[name, metric.descriptor].stderr,
+                _per_call_seed(self.seed, ckpt_id, name),
+            )
+            for name, response in dots.items()
+        }
+
+        def squared(grad: torch.Tensor) -> float | None:
+            return float(weighted_sum_sq_fp64(grad, metric.diag)) if config.coherence else None
+
+        t = probes[step.name]
+        current = Measurement(
+            schedule.step,
+            step.name,
+            t.n_valid,
+            step.geometry.clip,
+            t.loss_size,
+            t.net_size_P,
+            squared(grads[step.name]),
+            t.trace_stderr,
+            t.seed,
+            "replayed" if update.clip_grad_norm else "disabled",
+            step.recorded_clip,
+            step.geometry.clip,
+        )
+
+        def measure(
+            model: ModelBundle,
+            spec: EvalBatchSpec,
+            name: str,
+            index: int | None,
+            recorded: float | None,
+        ) -> Measurement:
+            need_grad = config.coherence or (
+                update.clip_grad_norm is not None
+                and (recorded is None or config.verify_clip_rtol is not None)
+            )
+            batch = self._measure_batch(
+                model,
+                ckpt_id,
+                f"history/{index}/{name}",
+                spec,
+                None,
+                step=step,
+                lag=True,
+                need_grad=need_grad,
+                track_no_gradient=need_grad and index is not None,
+            )
+            if batch.no_gradient:
+                raise ValueError(f"skipped parameter in history at step {index}")
+            replayed = update.clip_coefficient(batch.grad) if need_grad else None
+            if index is not None:
+                config.check_clip(index, recorded, replayed)
+            if update.clip_grad_norm is None:
+                clip, clip_source = 1.0, "disabled"
+            elif recorded is not None:
+                clip, clip_source = recorded, "recorded"
+            else:
+                assert replayed is not None
+                clip, clip_source = replayed, "replayed"
+            trace = next(tr for p, tr in batch.weighted if p.descriptor == metric.descriptor)
+            return Measurement(
+                index,
+                name,
+                batch.n_valid,
+                clip,
+                batch.loss_size,
+                trace.value,
+                squared(batch.grad),
+                trace.stderr,
+                batch.seed,
+                clip_source,
+                recorded,
+                replayed,
+            )
+
+        observed = [current]
+        source = config.source
+        for checkpoint, recorded in step.lags:
+            try:
+                model = checkpoint.model_bundle
+                if (
+                    model.loss_fn is not bundle.loss_fn
+                    or model.valid_mask_fn is not bundle.valid_mask_fn
+                    or model.forward_fn is not bundle.forward_fn
+                ):
+                    raise ValueError("history forward, loss or mask changed")
+                if _parameter_names(model) != _parameter_names(bundle) or any(
+                    a.shape != b.shape or a.dtype != b.dtype
+                    for a, b in zip(model.params, bundle.params, strict=True)
+                ):
+                    raise ValueError("history parameter layout or precision changed")
+                observed.append(
+                    measure(
+                        model,
+                        EvalBatchSpec.fixed(checkpoint.batch_a),
+                        step.name,
+                        checkpoint.step,
+                        recorded,
+                    )
+                )
+                del model
+            finally:
+                checkpoint.release()
+        fresh = tuple(
+            measure(bundle, spec, name, None, None)
+            for name, spec in self._fresh.items()
+            if schedule.last_lag
+        )
+        return HistoryMeasurements(
+            ckpt_id,
+            metric.descriptor,
+            schedule,
+            energy,
+            probes,
+            tuple(observed),
+            fresh,
+            {
+                **json.loads(step_metadata),
+                "trace_method": self._chi_net_method_cache[step.name],
+                "verify_clip_rtol": config.verify_clip_rtol,
+                "n_hutchinson": self.n_hutchinson,
+                "distribution": self._hutchinson_distribution_cache[step.name],
+                "micro_batch_size": self.micro_batch_size,
+                "n_ranks": get_world_size(),
+                "loss": "mean cross entropy",
+                "parameter_names": _parameter_names(bundle),
+                "parameter_shapes": [list(p.shape) for p in bundle.params],
+                "mask": "valid_mask_fn intersect labels != ignore_index",
+                "native_target_ignore_id": source.loss_ignore_index if source else None,
+                "run_id": source.metadata.get("run_id") if source else None,
+            },
+        )
+
+    def _history_rows(self, result: CheckpointResult, step: _Step) -> list[ResultRow]:
+        history = result.history
+        config = self.history
+        assert history is not None and config is not None and step.geometry is not None
+        estimate = history.reduce(config.method, previous=config.previous, tail=config.tail)
+        metadata = json.dumps(estimate.metadata, separators=(",", ":"))
+        metric = step.geometry.preconditioner
+        rows: list[ResultRow] = []
+        for name, probe in history.probes.items():
+            values = dict(estimate.values) if name == step.name else {}
+            values.update(history_response=probe.response, history_pos_cross=estimate.cross[name])
+            for observable, value in values.items():
+                if observable not in self.observables:
+                    continue
+                key = f"{observable}/{name}" if observable == "history_pos_cross" else observable
+                rows.append(
+                    ResultRow(
+                        checkpoint_id=result.checkpoint_id,
+                        revision=result.revision,
+                        batch_a=step.name,
+                        batch_b=name,
+                        n_valid_a=history.observed[0].n_valid,
+                        n_valid_b=probe.n_valid,
+                        observable=observable,
+                        value=value,
+                        preconditioner=metric.descriptor,
+                        preconditioner_eps=metric.eps,
+                        preconditioner_beta2=metric.beta2,
+                        preconditioner_capped_fraction=metric.capped_fraction(),
+                        chi_net_method=self._chi_net_method_cache[step.name],
+                        n_hutchinson=self.n_hutchinson,
+                        n_ranks=get_world_size(),
+                        micro_batch_size=self.micro_batch_size,
+                        hutchinson_distribution=self._hutchinson_distribution_cache[step.name],
+                        undefined_reason=estimate.undefined.get(key),
+                        history_method=config.label,
+                        history_metadata=metadata,
+                    )
+                )
+        if rows:
+            rows[0].history_inputs = history.to_json()
+        return rows
 
     def _resolve_update_response(self, ckpt_id: str) -> OptimizerUpdate | None:
         """The update the optimizer applied at this checkpoint, or ``None``."""
@@ -2366,6 +2709,7 @@ def analyze(
     preconditioner: PreconditionerLike | None = None,
     update_response: UpdateResponseFactory | None = None,
     step_alignment: bool = False,
+    history: HistoryKernel | None = None,
     chi_net_method: str | None = None,
     n_hutchinson: int = 32,
     hutchinson_distribution: str = "rademacher",
@@ -2399,6 +2743,7 @@ def analyze(
         preconditioner=preconditioner,
         update_response=update_response,
         step_alignment=step_alignment,
+        history=history,
         chi_net_method=chi_net_method,
         n_hutchinson=n_hutchinson,
         hutchinson_distribution=hutchinson_distribution,

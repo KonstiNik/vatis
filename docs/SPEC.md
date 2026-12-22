@@ -779,6 +779,175 @@ call `sink.enable_step_columns()` before the first flush. `read_results`
 preserves the extra columns and fills them with null for legacy files in a
 mixed read. With alignment disabled, the file schema stays unchanged.
 
+#### Offline history kernel
+
+Use `history=HistoryKernel(...)` with step alignment to measure the virtual
+batch of the **data** update. The signed response includes the entire
+updated first moment, including when the learning rate is zero. Direct
+decoupled weight decay remains in the full step alignment and response rows.
+
+```python
+from vatis import Analyzer, load_local_bundle
+from vatis.history import HistoryKernel, HistoryMeasurements
+from vatis.sinks import read_results
+
+source = load_local_bundle(run_dir, model_factory, steps=[t])
+[result] = Analyzer(
+    eval_batches={"T": source.batch_a_spec(), "U": u, "V": v},
+    cross_pairs=[("U", "V")],
+    update_response=source.update_response(realized=False),
+    step_alignment=True,
+    history=HistoryKernel("full", source=source, coherence=True,
+                          fresh_batches={"X": x, "Y": y}),
+    sink="history.parquet",
+).run(source.model_specs())
+
+# Reuse the measurements. No extra model passes.
+table = result.history
+full = table.reduce("full")
+baseline = table.reduce("current", tail="repeat")
+frozen = table.reduce("frozen", fresh_ids=["X"])
+partial = table.reduce("partial", previous=3, tail="frozen")
+print(partial.values["history_pos_self"], partial.cross["U"], partial.metadata)
+
+# One serialized table per target, on its first emitted history row.
+[data] = read_results("history.parquet")["history_inputs"].drop_null().to_pylist()
+restored = HistoryMeasurements.from_json(data)
+```
+
+**Definition.** T is the batch consumed at pre-step index t. A probe B
+can be any eval batch, including T. At lag k use the actual weights and
+batch of step t−k. Let u be the output gradient of mean cross entropy over
+that batch's valid tokens, J its masked output Jacobian, and g = Jᵀu.
+Use the **target step P** throughout, with identity for SGD. Use unnormalized
+self factors, without additional per-lag token-count scaling.
+
+```text
+w_k = (1−β₁) β₁ᵏ / (1−β₁^(t+1))     Adam and AdamW
+w_k = μᵏ                            ordinary torch momentum SGD
+ω_k = w_k c_(t−k)                   c is the global clip factor
+h   = Σ ω_k g_(t−k)                 data update = −η P h
+L   = Σ ω_k ‖u_(t−k)‖²
+N   = Σ ω_k Tr(J_(t−k) P J_(t−k)ᵀ)
+S   = Σ ω_k
+R   = Σ ω_k g_(t−k)ᵀ P g_(t−k)
+```
+
+Each sum runs from k=0 to t. Stacking the u and J blocks scaled by √ω
+gives the virtual loss signal and Jacobian. L and N are their squared
+signal norm and weighted trace. Use B's own `chi_loss` and step `chi_net_P`
+as L_B and N_B. The raw g_B enters the response, even on T.
+
+| Observable | Pair | Value |
+|---|---|---|
+| `history_energy` | T,T | E = hᵀ P h |
+| `history_response` | T,B | D(B) = g_Bᵀ P h |
+| `history_gain` | T,T | S |
+| `history_loss_size` | T,T | L |
+| `history_net_size_P` | T,T | N |
+| `history_pos_self` | T,T | E / (L N) |
+| `history_pos_cross` | T,B | D(B) / √(L_B N_B L N) |
+| `history_grad_sq_P` | T,T | R, with `coherence=True` |
+| `history_coherence` | T,T | E / (S R), with `coherence=True` |
+
+Positive cross-position means first-order descent for positive η. Where
+defined at positive η, `kappa_P_data = −history_pos_cross / √history_pos_self`.
+A vanishing data moment gives zero positions for positive sizes. Undefined
+ratios give NaN with an `undefined_reason`. On complete history with exact
+traces and replay, self-position and coherence lie in [0,1] and absolute
+cross-position is at most one. Approximate sizes, probe noise or replay
+error may violate these bounds. Values are never clipped.
+
+**Methods.** All methods keep the same E, D and probe factors. They use the
+recorded T once. With no momentum or at initialization all methods need
+only T. Choose one method per analyzer run.
+
+| Configuration | Contributions to S, L, N and optional R |
+|---|---|
+| `HistoryKernel("full", source=source)` | Read every earlier step with nonzero base weight. Gaps raise an error. |
+| `HistoryKernel("current", tail="repeat")` | Use T's factors and T's clip for each missing term. With `tail="unclipped"` use T's factors and clip 1 for earlier steps. |
+| `HistoryKernel("frozen", fresh_batches=pool)` | Apply the entire earlier base mass to the arithmetic mean of the individually clip-weighted fresh factors at target weights. |
+| `HistoryKernel("partial", source=source, previous=k, tail="frozen", fresh_batches=pool)` | Read exactly the previous k steps, stopping at initialization. Apply the frozen estimate only to the omitted base mass. The other explicit tails, `"repeat"` and `"unclipped"`, use lag zero alone to fill the missing mass, as in current. |
+
+The suffix is never rescaled. A measured lag has one clip factor in each
+sum, including R. Independent replacement batches follow the same input
+format as `eval_batches`. Supply batches with the original batching and
+masking policy. The caller controls sampling and disjointness. Fresh
+batches supplied even to a full run are measured for later comparisons
+when there is momentum history. `fresh_ids` selects a subset in the scalar
+reducer. Requesting more recorded steps than the table contains raises.
+
+**Input and assumptions.** The alignment requirements apply. All groups
+must share one constant first-moment coefficient. Use Adam, AdamW or
+ordinary SGD (0 ≤ μ ≤ 1) without Nesterov momentum or dampening. SGD
+needs the actual pre-step `checkpoint_step`. The Adam counter must agree
+with the checkpoint. Supply a run starting with an empty or zero buffer at step
+zero, with no resets, skipped parameter updates or changes of coefficient.
+The target alone cannot establish this. Use a deterministic forward and
+the mean-cross-entropy loss and mask of training throughout. The caller
+must verify these assumptions, including for custom model functions.
+
+Select complete **targets** with `steps=`. Obtain the target model and
+native update rule from the same source instance. A private checkpoint
+token distinguishes even same-named runs with identical batches. Callers
+supplying hand-built rules are responsible for this pairing.
+For recorded history, pass the
+same source that yielded the target model and supplied its update batch.
+The analyzer checks the required directories, files and step metadata before
+the first forward. Earlier steps outside the selection require only
+`model.safetensors`, `batch_a.npy` and `meta.json` with the correct `step`.
+They use the run's parameter order, model factory, loss and mask. Earlier
+optimizer files and successors are unnecessary.
+
+**Clipping.** The same global norm rule applies throughout. A checkpoint
+may include a `clip_factor` in `meta.json` in (0, 1] for the gradient
+computed **at that step**. Missing or null means recompute if clipping
+is active. The target always uses its replayed factor. Previous steps
+use the recorded factor where available. Fresh batches use replay.
+
+When both factors are available they are stored together. By default
+the analyzer warns if they differ by more than 1e-4 relative, which can
+happen with rounded weights. With `verify_clip_rtol=r` on `HistoryKernel`,
+the analyzer also runs the loss backward on earlier steps with recorded
+factors under active clipping and raises if the difference exceeds r
+(0 ≤ r < 1). When a gradient is unnecessary, the recorded factor and
+parameter participation are trusted. Supply `source=source` even for
+current and frozen methods to check optional target metadata.
+
+The run directory and metadata must describe a single trajectory.
+Optional per-step `buffer_origin`, `first_moment_coefficient` and
+`loss_ignore_index` declarations must agree with the zero origin, target
+coefficient and run's ignored target ID. If the run declares `run_id`,
+a per-step `run_id` must match it.
+
+**Cost and outputs.** The analyzer reuses target gradients and traces. It
+keeps the target model, optimizer state, cached eval gradients and step P,
+and loads one additional lag model at a time. Use `cross_grad_storage="cpu"`
+for host offload of the eval gradients. Each extra measurement needs the
+loss signal and Hutchinson passes plus a loss backward for unknown active
+clipping, explicit verification or coherence. For nonzero momentum at
+step t, full history loads t earlier models per rank. This can be costly. The scalar
+table grows with the number of sources. `observed` lists T first, then
+earlier steps. `fresh` uses batch IDs. Both include valid counts, clipping,
+self factors, optional squared gradient products, probe seeds and per-trace
+standard errors. `probes` holds D and B's factors. `provenance` records the
+target, precision, masking convention and estimator settings. A single
+draw gives no trace standard error. Combined history rows leave
+`value_probe_stderr` null because shared draws can induce covariance.
+
+Three optional columns extend alignment files. Include `history_method` in
+keys when combining methods, along with target, revision, pair, descriptor
+and observable. The method label includes the suffix length and missing
+tail policy where applicable, e.g. `partial[3]:frozen` or `current:repeat`.
+`history_metadata` is JSON describing the assumptions,
+covered interval, observed base fraction, missing base mass, observed
+clipping frequency and tail policy. `complete` describes **lag coverage**,
+independent of trace precision. For different suffix lengths or pools,
+also distinguish the metadata and the input run. `history_inputs` holds the
+JSON table once per target if any history row is emitted. Use
+`enable_history_columns()` before manually streaming mixed rows to one
+Parquet sink. History is off by default.
+
 #### Reading the P rows
 
 - **`|chi_pos_P| ≤ 1` for any non-negative `P`**: `delta_loss_P` is an inner

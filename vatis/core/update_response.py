@@ -59,7 +59,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -241,6 +241,9 @@ class OptimizerUpdate:
     # SGD has no saved step counter. Keep its checkpoint index separate from
     # the bias-correction counter, which remains zero for SGD.
     checkpoint_step: int | None = None
+    # Native bundles pair the model and update even across same-named runs
+    # with identical batches. No path or optimizer state is retained here.
+    _checkpoint_token: object | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.family not in (ADAM_FAMILY, SGD_FAMILY):
@@ -499,6 +502,52 @@ class OptimizerUpdate:
                         )
                 yield (offset + lo, offset + hi, *parts)
             offset += n
+
+    def history_products(
+        self,
+        grad_update: torch.Tensor,
+        grads_eval: Mapping[str, torch.Tensor],
+        params: Sequence[torch.Tensor],
+        geometry: StepGeometry,
+    ) -> tuple[float, dict[str, float]]:
+        """Compute h.T P h and g_B.T P h before learning-rate scaling.
+
+        h is the data moment, with Adam bias correction or ordinary SGD
+        momentum. Sum in moment space before multiplying by P to retain
+        cancellation, even at zero learning rate. No full vector is needed.
+        """
+        from vatis.core.history import Schedule
+
+        schedule = Schedule.from_update(self)
+        self._validate_inputs(grad_update, params)
+        if any(g.shape != grad_update.shape for g in grads_eval.values()):
+            raise ValueError("history probe gradient shape does not match the update")
+        if geometry.preconditioner.diag.shape != grad_update.shape:
+            raise ValueError("history diagonal shape does not match the update")
+        device = grad_update.device
+        energy = torch.zeros((), dtype=torch.float64, device=device)
+        dots = {name: torch.zeros_like(energy) for name in grads_eval}
+        beta = schedule.momentum
+        adam = self.family == ADAM_FAMILY
+        offset = 0
+        for index, param in enumerate(params):
+            first = None if self.first_moment is None else self.first_moment[index]
+            for lo in range(0, param.numel(), _CHUNK):
+                hi = min(lo + _CHUNK, param.numel())
+                region = slice(offset + lo, offset + hi)
+                h = grad_update[region].double() * geometry.clip
+                if adam:
+                    h.mul_(1 - beta)
+                if first is not None and beta:
+                    h += beta * first.reshape(-1)[lo:hi].to(h)
+                if adam:
+                    h.div_(1 - beta ** (self.step + 1))
+                ph = h * geometry.preconditioner.diag[region].to(h)
+                energy += (h * ph).sum()
+                for name, g in grads_eval.items():
+                    dots[name] += (g[region].to(h) * ph).sum()
+            offset += param.numel()
+        return float(energy), {name: float(dot) for name, dot in dots.items()}
 
     def predicted_delta(
         self,

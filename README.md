@@ -267,6 +267,22 @@ To compare both diagonals, also pass `preconditioner=source.preconditioner()`.
 rows. See [Step alignment](docs/SPEC.md#step-alignment) for the formulas,
 additional columns and a pivot example.
 
+### Offline history kernel
+
+With step alignment enabled, add `history=HistoryKernel("full", source=source)`
+from `vatis.history` to measure the momentum-weighted virtual batch. Select
+complete targets with `steps=`. Earlier lags need only weights, the actual
+update batch and step metadata. Every lag uses the target step's P.
+
+The analyzer reports gain, loss size, trace, self-position and signed
+cross-position for each eval batch. Positive cross-position means descent.
+Add `coherence=True` to `HistoryKernel` for gradient coherence. Use
+`HistoryKernel("current", tail="repeat")` with a single complete checkpoint
+to approximate earlier sizes and clipping by the current batch. All methods
+retain the actual data moment. See [Offline history kernel](docs/SPEC.md#offline-history-kernel)
+for frozen and partial estimates, assumptions and how to reuse the measured
+scalars. Include `history_method` in the key when comparing methods.
+
 ## Output
 
 Long-format parquet: one row per `(checkpoint, batch_a, batch_b, preconditioner,

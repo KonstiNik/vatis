@@ -18,7 +18,7 @@ For non-HF models, users supply the same four ingredients themselves and call
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -68,6 +68,9 @@ class ModelBundle:
     loss_fn: LossFn
     valid_mask_fn: ValidMaskFn
     identifier: str = ""
+    # Native bundles pair the model and update even across same-named runs
+    # with identical batches. No path or optimizer state is retained here.
+    _checkpoint_token: object | None = field(default=None, repr=False, compare=False)
 
 
 def causal_lm_forward(model: nn.Module, batch: Any) -> torch.Tensor:

@@ -77,6 +77,7 @@ from vatis.distributed.ddp import (  # noqa: E402
     init_distributed,
     shutdown_distributed,
 )
+from vatis.history import HistoryKernel  # noqa: E402
 from vatis.models.hf import ModelBundle  # noqa: E402
 
 
@@ -341,6 +342,17 @@ def main() -> int:
             eval_batches=eval_batches,
             preconditioner=precond,
             step_alignment=args.step_alignment,
+            history=HistoryKernel(
+                "frozen",
+                fresh_batches={
+                    "fresh": make_tiny_lm_batch(
+                        batch_size=args.batch_size, seed=2, pad_fraction=0.25, device="cpu"
+                    )
+                },
+                coherence=True,
+            )
+            if args.step_alignment
+            else None,
             cross_pairs=[("val", "other")] if args.step_alignment else None,
             update_response=None if update is None else (lambda ckpt_id: update),
             chi_net_method=args.chi_net_method,
