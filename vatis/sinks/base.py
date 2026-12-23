@@ -57,10 +57,10 @@ class ResultRow:
     - ``hutchinson_distribution``: the distribution the probes were drawn from
       (``"rademacher"`` / ``"gaussian"``), as the estimator that ran reports it.
 
-    ``chi_net_method``, ``n_ranks``, ``micro_batch_size`` and
-    ``hutchinson_distribution`` describe the run, like ``n_hutchinson``, and are
-    written on every row -- also on the ``chi_loss`` / ``delta_loss`` rows,
-    whose values no probe enters.
+    Every row carries ``n_ranks`` and ``micro_batch_size``. When a trace is
+    measured, ``chi_net_method``, ``hutchinson_distribution`` and ``n_hutchinson``
+    also describe the run on every row. Without a trace these three fields,
+    ``hutchinson_seed`` and ``value_probe_stderr`` are null.
     """
 
     checkpoint_id: str
