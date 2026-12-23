@@ -121,6 +121,7 @@ def _run_ddp_rows(
     update_response: bool = False,
     step_alignment: bool = False,
     mask_last_shard: bool = False,
+    observables: list[str] | None = None,
     adamw: bool = False,
     micro_batch_size: int | None = None,
     distribution: str | None = None,
@@ -147,6 +148,8 @@ def _run_ddp_rows(
         "--n-hutchinson",
         str(n_h),
     ]
+    if observables:
+        cmd += ["--observables", *observables]
     if method is not None:
         cmd += ["--chi-net-method", method]
     if pin_probes:
@@ -1033,3 +1036,58 @@ def test_ddp_alignment_uses_global_clipped_gradient(
             if r["preconditioner"] == "adamw_step"
         }
         assert actual == pytest.approx(expected, rel=3e-6, abs=1e-10)
+
+
+@pytest.mark.parametrize(
+    "observables", [["delta_loss"], ["chi_loss_normalized", "chi_net_normalized"]]
+)
+def test_selective_raw_cross_uneven_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observables: list[str]
+) -> None:
+    """Rank 1 has no valid val tokens. Both ranks contribute to other."""
+    seed = 13
+    by_rank = _run_ddp_rows(
+        tmp_path / "selective.json",
+        seed=seed,
+        batch_size=5,
+        n_h=3,
+        mask_last_shard=True,
+        pin_probes=True,
+        observables=observables,
+    )
+    monkeypatch.setattr(hutch_mod, "make_probe", ShapeKeyedProbe(4242))
+    torch.manual_seed(seed)
+    model = TinyTransformer().eval()
+    bundle = ModelBundle(
+        model=model,
+        params=list(model.parameters()),
+        forward_fn=lambda m, b: m(b["input_ids"]),
+        loss_fn=causal_lm_loss,
+        valid_mask_fn=causal_lm_valid_mask,
+        identifier="toy@step0",
+    )
+    batches = {
+        name: make_tiny_lm_batch(batch_size=5, seed=seed + i, pad_fraction=0.25)
+        for i, name in enumerate(("val", "other"))
+    }
+    batches["val"]["labels"][3:] = -100
+    full = analyze(
+        model=bundle,
+        revisions=["step0"],
+        eval_batches=batches,
+        cross_pairs=[("val", "other")],
+        n_hutchinson=3,
+        micro_batch_size=1,
+        sink=None,
+    )[0].rows
+    expected = [r for r in full if r.observable in observables]
+    assert len(expected) == 3 * len(observables)
+    for rows in by_rank:
+        for actual, ref in zip(rows, expected, strict=True):
+            for field in ("observable", "batch_a", "batch_b", "n_valid_a", "n_valid_b"):
+                assert actual[field] == getattr(ref, field)
+            assert actual["n_ranks"] == 2
+            assert actual["value"] == pytest.approx(ref.value, rel=DDP_REL)
+            assert actual["hutchinson_seed"] == (
+                None if ref.observable == "delta_loss" else ref.hutchinson_seed
+            )

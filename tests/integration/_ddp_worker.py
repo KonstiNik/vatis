@@ -237,6 +237,7 @@ def adamw_preconditioner(n_params: int) -> Preconditioner:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True)
+    parser.add_argument("--observables", nargs="+", help="raw self and cross subset")
     parser.add_argument("--step-alignment", action="store_true")
     parser.add_argument("--mask-last-shard", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
@@ -327,10 +328,11 @@ def main() -> int:
             batch["labels"][(args.batch_size + 1) // 2 :] = -100
         eval_batches = {"val": batch}
         update = None
-        if args.update_response:
+        if args.update_response or args.observables:
             eval_batches["other"] = make_tiny_lm_batch(
                 batch_size=args.batch_size, seed=args.seed + 1, pad_fraction=0.25, device="cpu"
             )
+        if args.update_response:
             if args.gated:
                 # Sequence 0 is in rank 0's shard; no other sequence has the token.
                 batch = eval_batches["val"] = gate_batch(batch, (0,))
@@ -354,7 +356,8 @@ def main() -> int:
             )
             if args.step_alignment
             else None,
-            cross_pairs=[("val", "other")] if args.step_alignment else None,
+            observables=args.observables,
+            cross_pairs=[("val", "other")] if args.step_alignment or args.observables else None,
             update_response=None if update is None else (lambda ckpt_id: update),
             chi_net_method=args.chi_net_method,
             hutchinson_distribution=args.hutchinson_distribution,

@@ -114,7 +114,7 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     from (`rademacher` / `gaussian`).
 
   `chi_net_method`, `n_ranks`, `micro_batch_size` and `hutchinson_distribution`
-  describe the run and are on every row, like `n_hutchinson`.
+  describe the run and are on every row when a trace runs, like `n_hutchinson`.
 - `vatis.sinks.read_results(path_or_paths)`: reads result files of any earlier
   column set into the current one (and concatenates several), so files written
   before a column existed stay usable next to new ones.
@@ -153,9 +153,13 @@ The labels are the single source of truth for what enters the loss
 - **Contradictory or impossible pad metadata is refused** with `BundleSchemaError` when the bundle is opened, also for uses that never touch the update batch (`mask_pad_in_loss: true` without an index, an index without it, a wrong JSON type, a negative index or one not below the model config's `vocab_size`). *To do:* correct the two fields in `metadata.json`; "Repairing contradictory pad fields" in the SPEC says how, including how the recorded `train_loss` settles which entry is wrong.
 
 The default estimator:
-- **The default `chi_net` estimator is `hutchinson` at every batch size.** Without an explicit `chi_net_method`, a batch of at most 32 sequences used to select `per_sequence_cv`. Such runs now leave out the control-variate correction, so `chi_net` and `chi_pos` (and their `_P` rows) change; where the two estimators were compared on the same probes (the committed Pythia-14m and Pythia-160m results, where `chi_pos` is of order 1e-7) they agreed to about four digits or better. Cost: `hutchinson` runs a forward for every probe and no per-sequence backwards; in the committed Pythia-160m table (measured with the whole batch as one micro-batch) the wall-clock of the two is about equal at 32 probes and `hutchinson` needs less peak memory; other micro-batch sizes and larger models have not been measured. The control variate has not shown a lower variance in any committed measurement (README, "Choosing the χ_net estimator"). Result files written by 0.2.x do not record which estimator produced them; from this release on every row carries it in the `chi_net_method` column (see "Added"). *To do:* pass `chi_net_method="per_sequence_cv"` (CLI: `--chi-net-method per_sequence_cv`) to keep the previous estimator. That restores the estimator, not the 0.2.x numbers: the probe draw changed in this release as well (see "Changed").
+- **The default `chi_net` estimator is `hutchinson` at every batch size.** Without an explicit `chi_net_method`, a batch of at most 32 sequences used to select `per_sequence_cv`. Such runs now leave out the control-variate correction, so `chi_net` and `chi_pos` (and their `_P` rows) change; where the two estimators were compared on the same probes (the committed Pythia-14m and Pythia-160m results, where `chi_pos` is of order 1e-7) they agreed to about four digits or better. Cost: `hutchinson` runs a forward for every probe and no per-sequence backwards; in the committed Pythia-160m table (measured with the whole batch as one micro-batch) the wall-clock of the two is about equal at 32 probes and `hutchinson` needs less peak memory; other micro-batch sizes and larger models have not been measured. The control variate has not shown a lower variance in any committed measurement (README, "Choosing the χ_net estimator"). Result files written by 0.2.x do not record which estimator produced them; from this release every row of a run with traces carries it in the `chi_net_method` column (see "Added"). *To do:* pass `chi_net_method="per_sequence_cv"` (CLI: `--chi-net-method per_sequence_cv`) to keep the previous estimator. That restores the estimator, not the 0.2.x numbers: the probe draw changed in this release as well (see "Changed").
 
 ### Changed
+- Explicit raw `observables` selections in `Analyzer` and `analyze()` skip
+  unnecessary gradients, loss factors and trace estimates. With no trace,
+  the probe count, method, distribution, seed and probe error are null.
+  Default and optimizer-aware runs retain their existing measurements.
 - **Hutchinson probes are drawn on the CPU** and copied to the device, so a seed
   now identifies one probe set on every device, and the default Rademacher draw
   is bit-packed. Consequence: for a given `seed`, `chi_net` (and therefore

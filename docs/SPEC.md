@@ -1055,8 +1055,8 @@ These two are the same regardless of which `χ_net` estimator is used.
   for `g_B`. Then `δL = g_A · g_B`. **Two backwards total**, regardless of
   granularity. For the self case `δL(A, A) = ‖g_A‖²`, only one backward is needed.
 
-Total fixed cost per `(checkpoint, eval-batch-pair)`: **2 backwards** (or 1 for
-self). Everything else goes into `χ_net`.
+For the full decomposition each batch needs one ordinary backward per
+nonempty micro-batch. The remaining backwards estimate `χ_net`.
 
 ### `χ_net` estimation: three methods
 
@@ -1215,7 +1215,7 @@ number of valid (non-pad, non-ignored) tokens.
   χ̃_loss = √(N_A · N_B) · χ_loss
   χ̃_net  = χ_net / √(N_A · N_B)
   ```
-  Both unnormalized and normalized values are written to the result sink.
+  By default both unnormalized and normalized values are written to the result sink.
 
 ## Scope
 
@@ -1345,6 +1345,41 @@ results = analyze(
 
 `analyze()` is the one-shot convenience. The underlying `Analyzer` class is
 exposed for users who want to drive the loop themselves.
+
+### Selecting raw observables
+
+`Analyzer` and `analyze()` apply the same selection to each self pair and
+each requested cross pair. Without a preconditioner or update response,
+the analyzer takes the union of the following requirements for each named
+batch. It fetches each batch once per checkpoint and emits only the requested
+rows, in the requested order. `observables=None` retains the full decomposition.
+
+| Raw observables | Work per named batch |
+| --- | --- |
+| `chi_loss`, `chi_loss_normalized` | Compute the closed-form CE factor during the forward pass that counts valid tokens. |
+| `delta_loss` | Compute the valid-token mean gradient. Cache it for cross products only where needed. |
+| `chi_net`, `chi_net_normalized` | Run the chosen trace estimator. |
+| `chi_pos` | Compute all three components and their ratio. |
+
+A nonempty request retains one forward without gradients per micro-batch
+because the valid mask can depend on logits. This gives the same counts
+and micro-batch weights as a full run. Each gradient and trace is reduced
+across ranks before forming cross products or geometric means. For example,
+`observables=["delta_loss"]` skips the closed-form factor and every probe.
+The positive `n_hutchinson` setting remains required but has no effect on
+these values.
+
+With `observables=["chi_loss_normalized", "chi_net_normalized"]`, Hutchinson
+runs only probe backwards. No ordinary parameter gradient is allocated or
+stored. The opt-in `per_sequence_cv` estimator still needs its own loss
+backwards. The shipped label convention and mask checks apply when the
+ordinary backward is skipped. A custom loss function is checked only when
+it is evaluated. When all three factors are available the analyzer keeps
+the position bound check even if the position row is omitted.
+
+With a preconditioner or update response configured, including step
+alignment or history, selection still filters rows while retaining the
+existing computations for those modes.
 
 ### EvalBatchSpec
 
@@ -1681,7 +1716,7 @@ n_valid_a          int64
 n_valid_b          int64
 observable         str           # "chi_loss" | "chi_loss_normalized" | "chi_net" | ...
 value              float64
-n_hutchinson       int32         # the n_hutchinson the run was made with, on every row
+n_hutchinson       int32         # probes per micro-batch, null when no trace ran
 hutchinson_seed    int64         # null if not applicable
 wallclock_s        float64
 preconditioner     str           # "none" on raw rows; the P descriptor on P rows
@@ -1792,7 +1827,11 @@ These say how a row was obtained. They do not change any value.
   (`"rademacher"` or `"gaussian"`), as reported by the estimator that ran. The
   two give different draws for the same seed and different variances.
 
-**Which rows carry what.** `chi_net_method`, `n_ranks`, `micro_batch_size` and
+**Which rows carry what.** A raw request that skips the trace records
+`n_ranks` and `micro_batch_size` and leaves `chi_net_method`, `n_hutchinson`,
+`hutchinson_distribution`, `hutchinson_seed` and `value_probe_stderr` null.
+
+When a trace runs, `chi_net_method`, `n_ranks`, `micro_batch_size` and
 `hutchinson_distribution` describe the run, exactly like `n_hutchinson`, and
 are written on **every** row — also on `chi_loss` and `delta_loss` rows, whose
 values no probe enters, so that any subset of a file still says which run it

@@ -238,6 +238,7 @@ def test_native_lags_round_trip_and_rejections(tmp_path, monkeypatch):
     table = HistoryMeasurements.from_json(row["history_inputs"])
     assert table.reduce("full").values[row["observable"]] == row["value"]
     assert "history_coherence" not in table.reduce("full").values
+    assert table.observed[1].grad_sq_P is None
     assert table.provenance["micro_batch_size"] == 64
     with pytest.raises(ValueError, match="source must own"):
         _run(_source(path, steps=[1]), **opts)

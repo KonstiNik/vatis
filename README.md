@@ -290,10 +290,33 @@ values predict descent for a positive learning rate. See
 [Decoupled weight decay](docs/SPEC.md#decoupled-weight-decay-in-the-history-kernel)
 for the single-row normalization and offline reductions.
 
+## Selecting raw observables
+
+Use `observables` in `Analyzer` or `analyze()` to limit both computation and
+output. For example, to measure a gradient product between two batches
+without estimating a trace, run
+
+```python
+from vatis import Analyzer
+
+products = Analyzer(
+    eval_batches={"a": batch_a, "b": batch_b},
+    cross_pairs=[("a", "b")],
+    observables=["delta_loss"],
+).run([(bundle, "step0")])
+```
+
+This returns both self products and the cross product. For just the two
+normalized factors use `observables=["chi_loss_normalized", "chi_net_normalized"]`.
+With the default Hutchinson estimator this skips the ordinary gradient
+backward and its cache. Requesting `chi_pos` computes all three components.
+Calls configured with a preconditioner or update response keep the full
+measurement path. See [Selecting raw observables](docs/SPEC.md#selecting-raw-observables).
+
 ## Output
 
-Long-format parquet: one row per `(checkpoint, batch_a, batch_b, preconditioner,
-observable)`; `chi_loss` and `chi_net` are written both unnormalized and as
+The Parquet file has one row per `(checkpoint, batch_a, batch_b, preconditioner,
+observable)`. By default `chi_loss` and `chi_net` are written both unnormalized and as
 `_normalized`. Load with pandas/pyarrow and pivot on `observable` to get one
 line per checkpoint and batch pair with all values side by side (recipe in the
 spec); the `preconditioner` column says which `P` the `_P` values used. The
@@ -311,6 +334,9 @@ Each row also says how it was obtained and how far to trust it:
 | `value_probe_stderr` | standard error of `value` from the random probes (null for `chi_loss` / `delta_loss`, which are not sampled, and with a single probe) |
 | `micro_batch_size` | the micro-batch size of the run; the sampled values and their standard error are specific to it |
 | `hutchinson_distribution` | the distribution of the probes (`rademacher` / `gaussian`) |
+
+When a raw request skips the trace, `chi_net_method`, `n_hutchinson`,
+`hutchinson_distribution`, `hutchinson_seed` and `value_probe_stderr` are null.
 
 `value_probe_stderr` is the probe sampling error of that run — same batch, same
 micro-batch cut. It is not a data-sampling error, and for `chi_pos` and cross
