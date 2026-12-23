@@ -129,9 +129,11 @@ These two are the same regardless of which `χ_net` estimator we use.
   ```
   Zero backward passes through θ — pure tensor op on logits. For other losses we call `torch.autograd.grad(L, logits)`, which is one cheap backward through the loss head only.
 
-- `δL(A, B)`: one full backward of `L^A` w.r.t. θ → flatten gradient `g_A`. Same for `g_B`. Then `δL = g_A · g_B`. **Two backwards total**, regardless of granularity. For the self case `δL(A, A) = ‖g_A‖²`, only one backward is needed.
-
-For the full decomposition each batch needs one ordinary backward per nonempty micro-batch. The remaining backwards estimate `χ_net`.
+- `δL(A, B) = g_A · g_B` uses each batch's gradient of its valid-token mean
+  loss. The analyzer computes each gradient once per named batch, with one
+  ordinary backward per micro-batch that contains valid tokens. The self
+  product `δL(A, A) = ‖g_A‖²` and cross products reuse these gradients.
+  Trace estimation adds its own backward passes when requested.
 
 ### Selective raw requests
 
